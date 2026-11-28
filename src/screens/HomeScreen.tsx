@@ -24,6 +24,8 @@ import AvailableRidesScreen from './AvailableRidesScreen';
 import BookRideScreen from './BookRideScreen';
 import ParcelBookingView from './ParcelBookingView';
 import LocationInput from '../components/LocationInput';
+import { getPrimaryLocationName, parseValidCoordinates } from '../utils/fuzzyLocation';
+import { seedRecentLocationsFromRides } from '../utils/recentLocations';
 import {
     saveFormDraft,
     loadFormDraft,
@@ -86,6 +88,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({
     const [selectedRide, setSelectedRide] = useState<Ride | null>(null);
     const [pickup, setPickup] = useState(() => loadFormDraft('home_pickup', '', draftScope));
     const [dropoff, setDropoff] = useState(() => loadFormDraft('home_dropoff', '', draftScope));
+    const [pickupCoords, setPickupCoords] = useState<{ lat: number; lng: number } | null>(null);
     const [date, setDate] = useState(() =>
         resolveDraftDate(loadFormDraft('home_date', getTodayDisplayDate(), draftScope))
     );
@@ -132,6 +135,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({
             prevDraftScopeRef.current = draftScope;
             setPickup(loadFormDraft('home_pickup', '', draftScope));
             setDropoff(loadFormDraft('home_dropoff', '', draftScope));
+            setPickupCoords(null);
             setDate(resolveDraftDate(loadFormDraft('home_date', getTodayDisplayDate(), draftScope)));
             setDepartureTime(loadFormDraft('home_departureTime', '', draftScope));
             setTimePeriod(loadFormDraft('home_timePeriod', 'AM', draftScope));
@@ -231,7 +235,9 @@ const HomeScreen: React.FC<HomeScreenProps> = ({
             if (response.ok) {
                 const data = await parseJsonSafe(response);
                 if (isMountedRef.current && !abort.signal.aborted) {
-                    setRecentRides(Array.isArray(data) ? data : []);
+                    const ridesList = Array.isArray(data) ? data : [];
+                    setRecentRides(ridesList);
+                    seedRecentLocationsFromRides(ridesList, user?.id).catch(() => {});
                 }
             } else {
                 if (isMountedRef.current) {
@@ -481,6 +487,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({
             if (response.ok) {
                 setPickup('');
                 setDropoff('');
+                setPickupCoords(null);
                 setPricePerSeat('');
                 clearFormDraft('home_pickup', draftScope);
                 clearFormDraft('home_dropoff', draftScope);
@@ -559,6 +566,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({
                     clearFormDraft('home_dropoff', draftScope);
                     clearFormDraft('home_departureTime', draftScope);
                     clearFormDraft('home_date', draftScope);
+                    setPickupCoords(null);
                     setSelectedRide(null);
                     setView('home');
                     popSubViewHistory();
@@ -656,19 +664,23 @@ const HomeScreen: React.FC<HomeScreenProps> = ({
                     value={pickup}
                     onChangeText={(text) => {
                         setPickup(text);
+                        setPickupCoords(null);
                         setPickupLandmarks([]);
                         landmarksAbortRef.current?.abort();
                     }}
                     onSelect={async (res) => {
-                        setPickup(res.display_name.split(',')[0].trim());
-                        // Fetch the 3km local landmarks using our new Overpass API!
-                        if (!isDriver && res.lat && res.lon) {
+                        setPickup(getPrimaryLocationName(res));
+                        const coords = res.type !== 'custom' ? parseValidCoordinates(res.lat, res.lon) : null;
+                        setPickupCoords(coords ? { lat: coords.lat, lng: coords.lng } : null);
+
+                        // Fetch the 3km local landmarks using our Overpass API!
+                        if (!isDriver && coords) {
                             landmarksAbortRef.current?.abort();
                             const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
                             landmarksAbortRef.current = controller;
                             try {
                                 const response = await apiRequest(
-                                    `/api/location/landmarks?lat=${res.lat}&lon=${res.lon}`,
+                                    `/api/location/landmarks?lat=${coords.lat}&lon=${coords.lng}`,
                                     controller ? { signal: controller.signal } : {},
                                     logout
                                 );
@@ -685,6 +697,9 @@ const HomeScreen: React.FC<HomeScreenProps> = ({
                     }}
                     labelColor={pickupLabelColor}
                     containerZIndex={3000}
+                    field="pickup"
+                    role={isDriver ? 'driver' : 'passenger'}
+                    userId={user?.id}
                 />
 
                 {!isDriver && pickupLandmarks.length > 0 && (
@@ -724,9 +739,13 @@ const HomeScreen: React.FC<HomeScreenProps> = ({
                     label={t('home.dropoffLabel')}
                     value={dropoff}
                     onChangeText={setDropoff}
-                    onSelect={(res) => setDropoff(res.display_name.split(',')[0].trim())}
+                    onSelect={(res) => setDropoff(getPrimaryLocationName(res))}
                     labelColor={dropoffLabelColor}
                     containerZIndex={2000}
+                    field="dropoff"
+                    role={isDriver ? 'driver' : 'passenger'}
+                    userId={user?.id}
+                    biasCoords={pickupCoords}
                 />
 
                 {isDriver && (
@@ -923,8 +942,20 @@ const HomeScreen: React.FC<HomeScreenProps> = ({
                 <View style={styles.recentRow}>
                     {(recentRides || []).slice(0, 2).map((ride, index) => (
 
-                        <View
+                        <TouchableOpacity
                             key={index}
+                            testID={`recent-route-card-${index}`}
+                            activeOpacity={0.8}
+                            onPress={() => {
+                                const nextPickup = typeof ride.pickup === 'string' ? ride.pickup.split(',')[0].trim() : '';
+                                const nextDropoff = typeof ride.dropoff === 'string' ? ride.dropoff.split(',')[0].trim() : '';
+                                if (nextPickup) setPickup(nextPickup);
+                                if (nextDropoff) setDropoff(nextDropoff);
+                                setPickupLandmarks([]);
+                                landmarksAbortRef.current?.abort();
+                                const coords = parseValidCoordinates(ride.pickupLat, ride.pickupLng ?? ride.pickupLon);
+                                setPickupCoords(coords ? { lat: coords.lat, lng: coords.lng } : null);
+                            }}
                             style={[
                                 styles.recentCard,
                                 {
@@ -973,7 +1004,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({
                                     </Text>
                                 </View>
                             )}
-                        </View>
+                        </TouchableOpacity>
                     ))}
                 </View>
             )}

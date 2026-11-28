@@ -7,12 +7,13 @@ import {
     TouchableOpacity,
     ActivityIndicator,
 } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { API_BASE } from '../apiConfig';
 import BackButton from '../components/BackButton';
+import { searchLocationSuggestions } from '../services/locationSearch';
+import { parseValidCoordinates } from '../utils/fuzzyLocation';
 
 // Hardcoded coordinates for villages missing from OSM/Nominatim
 const KNOWN_LOCATIONS: Record<string, { lat: string; lon: string }> = {
@@ -20,20 +21,16 @@ const KNOWN_LOCATIONS: Record<string, { lat: string; lon: string }> = {
     rima: { lat: '29.833', lon: '79.800' },
 };
 
-// Route geocode requests through the backend proxy (avoids BUG-019 direct Nominatim violation)
+// Route geocode requests through the authenticated backend search endpoint (supports ES envelope & legacy array)
 const geocodeLocation = async (name: string): Promise<{ lat: string; lon: string } | null> => {
     const key = name.toLowerCase().trim();
     if (KNOWN_LOCATIONS[key]) return KNOWN_LOCATIONS[key];
     try {
-        const token = await AsyncStorage.getItem('auth_token');
-        const query = `${name}, Uttarakhand, India`;
-        const res = await fetch(`${API_BASE}/api/location/search?q=${encodeURIComponent(query)}`, {
-            headers: token ? { 'Authorization': `Bearer ${token}` } : {},
-        });
-        if (!res.ok) return null;
-        const data = await res.json();
-        if (!data || data.length === 0) return null;
-        return { lat: data[0].lat, lon: data[0].lon };
+        const res = await searchLocationSuggestions({ query: name.trim(), limit: 1 });
+        const first = res.ok ? res.results[0] : undefined;
+        const coords = first ? parseValidCoordinates(first.lat, first.lon) : null;
+        if (!coords) return null;
+        return { lat: coords.latStr, lon: coords.lonStr };
     } catch {
         return null;
     }

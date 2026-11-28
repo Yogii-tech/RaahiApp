@@ -10,89 +10,94 @@ import {
     Platform,
 } from 'react-native';
 import { useTheme } from '../context/ThemeContext';
-import { apiRequest } from '../utils/api';
 import { useAuth } from '../context/AuthContext';
-import { createTtlCache } from '../utils/ttlCache';
 import {
     FORM_LABEL_TYPOGRAPHY,
     FORM_INPUT_TEXT_TYPOGRAPHY,
     FORM_INPUT_BOX_METRICS,
 } from '../styles/formTypography';
+import {
+    COMMON_UTTARAKHAND_TOWNS,
+    DEFAULT_POPULAR_LOCATIONS,
+    LocationSearchField,
+    LocationSearchRole,
+    LocationSuggestion,
+    fuzzyMatchLocations,
+    getPrimaryLocationName,
+    getSuggestionHighlightSegments,
+    normalizeLocationText,
+} from '../utils/fuzzyLocation';
+import {
+    RecentLocationItem,
+    getCachedRecentLocations,
+    loadRecentLocations,
+    recordRecentLocation,
+    _resetRecentLocationsForTests,
+} from '../utils/recentLocations';
+import {
+    getCachedLocationSuggestions,
+    mergeLocationSuggestions,
+    searchLocationSuggestions,
+    _resetLocationSearchCacheForTests,
+} from '../services/locationSearch';
 
-interface GeoResult {
-    place_id: string | number;
-    display_name: string;
-    lat: string;
-    lon: string;
-    type: string;
-}
+export type GeoResult = LocationSuggestion;
 
 interface LocationInputProps {
     label: string;
     value: string;
     onChangeText: (text: string) => void;
-    onSelect: (result: GeoResult) => void;
+    onSelect: (result: LocationSuggestion) => void;
     placeholder?: string;
     labelColor?: string;
     containerZIndex?: number;
+    field?: LocationSearchField;
+    role?: LocationSearchRole;
+    userId?: string | null;
+    biasCoords?: { lat: number; lng: number } | null;
+    allowCustomFallback?: boolean;
 }
 
-const COMMON_UTTARAKHAND_TOWNS: GeoResult[] = [
-    { place_id: 't1', display_name: 'Almora, Uttarakhand', lat: '29.5892', lon: '79.6467', type: 'town' },
-    { place_id: 't2', display_name: 'Bageshwar, Uttarakhand', lat: '29.8404', lon: '79.7694', type: 'town' },
-    { place_id: 't3', display_name: 'Dehradun, Uttarakhand', lat: '30.3165', lon: '78.0322', type: 'city' },
-    { place_id: 't4', display_name: 'Rishikesh, Uttarakhand', lat: '30.0869', lon: '78.2676', type: 'town' },
-    { place_id: 't5', display_name: 'Haldwani, Uttarakhand', lat: '29.2183', lon: '79.5130', type: 'city' },
-    { place_id: 't6', display_name: 'Nainital, Uttarakhand', lat: '29.3919', lon: '79.4542', type: 'town' },
-    { place_id: 't7', display_name: 'Haridwar, Uttarakhand', lat: '29.9457', lon: '78.1642', type: 'city' },
-    { place_id: 't8', display_name: 'Roorkee, Uttarakhand', lat: '29.8543', lon: '77.8880', type: 'city' },
-    { place_id: 't9', display_name: 'Rudrapur, Uttarakhand', lat: '28.9816', lon: '79.4059', type: 'city' },
-    { place_id: 't10', display_name: 'Kashipur, Uttarakhand', lat: '29.2104', lon: '78.9619', type: 'city' },
-    { place_id: 't11', display_name: 'Pithoragarh, Uttarakhand', lat: '29.5829', lon: '80.2182', type: 'town' },
-    { place_id: 't12', display_name: 'Ramnagar, Uttarakhand', lat: '29.3948', lon: '79.1271', type: 'town' },
-    { place_id: 't13', display_name: 'Kotdwar, Uttarakhand', lat: '29.7491', lon: '78.5255', type: 'town' },
-    { place_id: 't14', display_name: 'Mussoorie, Uttarakhand', lat: '30.4598', lon: '78.0664', type: 'town' },
-    { place_id: 't15', display_name: 'Ranikhet, Uttarakhand', lat: '29.6434', lon: '79.4322', type: 'town' },
-    { place_id: 't16', display_name: 'Chamoli, Uttarakhand', lat: '30.2736', lon: '79.3234', type: 'town' },
-    { place_id: 't17', display_name: 'Uttarkashi, Uttarakhand', lat: '30.7268', lon: '78.4354', type: 'town' },
-    { place_id: 't18', display_name: 'Pauri, Uttarakhand', lat: '30.1458', lon: '78.7758', type: 'town' },
-    { place_id: 't19', display_name: 'Tehri, Uttarakhand', lat: '30.3807', lon: '78.4800', type: 'town' },
-    { place_id: 't20', display_name: 'Joshimath, Uttarakhand', lat: '30.5506', lon: '79.5660', type: 'town' },
-    { place_id: 't21', display_name: 'Badrinath, Uttarakhand', lat: '30.7433', lon: '79.4938', type: 'town' },
-    { place_id: 't22', display_name: 'Kedarnath, Uttarakhand', lat: '30.7352', lon: '79.0669', type: 'town' },
-    { place_id: 't23', display_name: 'Gangotri, Uttarakhand', lat: '30.9947', lon: '78.9398', type: 'town' },
-    { place_id: 't24', display_name: 'Yamunotri, Uttarakhand', lat: '31.0140', lon: '78.4600', type: 'town' },
-];
-
-const DEFAULT_POPULAR_LOCATIONS: GeoResult[] = [
-    { place_id: 'p1', display_name: 'Rishikesh, Uttarakhand', lat: '30.0869', lon: '78.2676', type: 'popular' },
-    { place_id: 'p2', display_name: 'Dehradun, Uttarakhand', lat: '30.3165', lon: '78.0322', type: 'popular' },
-    { place_id: 'p3', display_name: 'Bageshwar, Uttarakhand', lat: '29.8404', lon: '79.7694', type: 'popular' },
-    { place_id: 'p4', display_name: 'Haldwani, Uttarakhand', lat: '29.2183', lon: '79.5130', type: 'popular' },
-];
-
-const LOCATION_SEARCH_DEBOUNCE_MS = 380;
+const LOCATION_SEARCH_DEBOUNCE_MS = 300;
 const MIN_REMOTE_SEARCH_LENGTH = 2;
-const LOCATION_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
-const LOCATION_SEARCH_CACHE_MAX_ENTRIES = 60;
+const MAX_DROPDOWN_RESULTS = 8;
 
-const locationSearchCache = createTtlCache<GeoResult[]>({
-    maxEntries: LOCATION_SEARCH_CACHE_MAX_ENTRIES,
-    ttlMs: LOCATION_SEARCH_CACHE_TTL_MS,
-});
+export { _resetLocationSearchCacheForTests, _resetRecentLocationsForTests };
 
-/** Clears shared autocomplete cache (intended for unit tests). */
-export function _resetLocationSearchCacheForTests(): void {
-    locationSearchCache.clear();
-}
-
-const buildCustomResult = (query: string): GeoResult => ({
-    place_id: 'custom',
+const buildCustomResult = (query: string): LocationSuggestion => ({
+    place_id: `custom-${normalizeLocationText(query) || 'place'}`,
+    name: query,
     display_name: `${query}, Uttarakhand (Custom)`,
-    lat: '30.0869',
-    lon: '78.2676',
+    subtitle: 'Custom location',
+    lat: '',
+    lon: '',
     type: 'custom',
 });
+
+function buildIdleSuggestions(recentPlaces: RecentLocationItem[]): LocationSuggestion[] {
+    const combined = mergeLocationSuggestions({
+        recentMatches: recentPlaces.slice(0, 4),
+        remoteResults: [],
+        presetMatches: DEFAULT_POPULAR_LOCATIONS,
+        limit: 6,
+    });
+    return combined;
+}
+
+function getInstantFuzzyMatches(
+    trimmed: string,
+    recentPlaces: RecentLocationItem[]
+): { recentMatches: LocationSuggestion[]; presetMatches: LocationSuggestion[]; combined: LocationSuggestion[] } {
+    const recentMatches = fuzzyMatchLocations(trimmed, recentPlaces, 4);
+    const presetMatches = fuzzyMatchLocations(trimmed, COMMON_UTTARAKHAND_TOWNS, 6);
+    const combined = mergeLocationSuggestions({
+        recentMatches,
+        remoteResults: [],
+        presetMatches,
+        limit: MAX_DROPDOWN_RESULTS,
+    });
+    return { recentMatches, presetMatches, combined };
+}
 
 const LocationInput: React.FC<LocationInputProps> = ({
     label,
@@ -102,22 +107,46 @@ const LocationInput: React.FC<LocationInputProps> = ({
     placeholder,
     labelColor,
     containerZIndex,
+    field = 'pickup',
+    role = 'passenger',
+    userId,
+    biasCoords,
+    allowCustomFallback = true,
 }) => {
     const { colors, isDark } = useTheme();
-    const { logout } = useAuth();
-    const [suggestions, setSuggestions] = useState<GeoResult[]>([]);
+    const { user, logout } = useAuth();
+    const effectiveUserId = userId !== undefined ? userId : user?.id ?? null;
+
+    const [recentPlaces, setRecentPlaces] = useState<RecentLocationItem[]>(() =>
+        getCachedRecentLocations(effectiveUserId, field)
+    );
+    const [suggestions, setSuggestions] = useState<LocationSuggestion[]>([]);
     const [loading, setLoading] = useState(false);
     const [showDropdown, setShowDropdown] = useState(false);
     const [isFocused, setIsFocused] = useState(false);
-    const timerRef = useRef<NodeJS.Timeout | null>(null);
-    const blurTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+    const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const suggestAbortRef = useRef<AbortController | null>(null);
     const suggestSeqRef = useRef(0);
     const inputFocusedRef = useRef(false);
-    // On web, a click on a dropdown item fires: mousedown → input blur → mouseup → click.
-    // If we close the dropdown on blur, the item's click never fires.
-    // We track mousedown-on-dropdown so the blur handler knows to keep the dropdown open.
+    const recentPlacesRef = useRef(recentPlaces);
+    recentPlacesRef.current = recentPlaces;
+    // On web, a click on a dropdown item fires: mousedown -> input blur -> mouseup -> click.
     const mouseDownOnDropdown = useRef(false);
+
+    useEffect(() => {
+        let active = true;
+        setRecentPlaces(getCachedRecentLocations(effectiveUserId, field));
+        loadRecentLocations(effectiveUserId, field).then(items => {
+            if (active) {
+                setRecentPlaces(items);
+            }
+        });
+        return () => {
+            active = false;
+        };
+    }, [effectiveUserId, field]);
 
     useEffect(() => {
         return () => {
@@ -127,33 +156,42 @@ const LocationInput: React.FC<LocationInputProps> = ({
         };
     }, []);
 
-    const fetchSuggestions = async (query: string) => {
+    const fetchRemoteSuggestions = async (query: string) => {
         suggestAbortRef.current?.abort();
         const seq = ++suggestSeqRef.current;
 
         const trimmed = query.trim();
         if (trimmed.length < MIN_REMOTE_SEARCH_LENGTH) {
-            setSuggestions([]);
+            setSuggestions(trimmed.length > 0 ? getInstantFuzzyMatches(trimmed, recentPlacesRef.current).combined : []);
             setLoading(false);
             return;
         }
 
-        const lowerQuery = trimmed.toLowerCase();
-
-        // 1. Check local Uttarakhand towns first for instant zero-network autocomplete.
-        const localMatches = COMMON_UTTARAKHAND_TOWNS.filter(town =>
-            town.display_name.toLowerCase().includes(lowerQuery)
+        const { recentMatches, presetMatches, combined: localCombined } = getInstantFuzzyMatches(
+            trimmed,
+            recentPlacesRef.current
         );
-        if (localMatches.length > 0) {
-            setSuggestions(localMatches);
-            setLoading(false);
-            return;
-        }
 
-        // 2. Check bounded client TTL cache before hitting backend / Nominatim proxy.
-        const cached = locationSearchCache.get(lowerQuery);
+        const cached = getCachedLocationSuggestions({
+            query: trimmed,
+            field,
+            role,
+            lat: biasCoords?.lat,
+            lng: biasCoords?.lng,
+            limit: MAX_DROPDOWN_RESULTS,
+        });
         if (cached) {
-            setSuggestions(cached);
+            const mergedCached = mergeLocationSuggestions({
+                recentMatches,
+                remoteResults: cached,
+                presetMatches,
+                limit: MAX_DROPDOWN_RESULTS,
+            });
+            setSuggestions(
+                mergedCached.length > 0
+                    ? mergedCached
+                    : (allowCustomFallback ? [buildCustomResult(trimmed)] : [])
+            );
             setLoading(false);
             return;
         }
@@ -162,35 +200,44 @@ const LocationInput: React.FC<LocationInputProps> = ({
         suggestAbortRef.current = controller;
         setLoading(true);
         try {
-            const res = await apiRequest(
-                `/api/location/search?q=${encodeURIComponent(trimmed + ', Uttarakhand, India')}`,
-                controller ? { signal: controller.signal } : {},
-                logout
-            );
+            const response = await searchLocationSuggestions({
+                query: trimmed,
+                field,
+                role,
+                lat: biasCoords?.lat,
+                lng: biasCoords?.lng,
+                limit: MAX_DROPDOWN_RESULTS,
+                signal: controller?.signal,
+                logout,
+            });
             if (seq !== suggestSeqRef.current || controller?.signal.aborted) return;
 
-            if (res.ok) {
-                const data = await res.json();
-                if (seq !== suggestSeqRef.current || controller?.signal.aborted) return;
-                const mapped: GeoResult[] = Array.isArray(data) && data.length > 0
-                    ? data.map((d: any) => ({
-                        place_id: d.place_id,
-                        display_name: d.display_name,
-                        lat: d.lat,
-                        lon: d.lon,
-                        type: d.type,
-                    }))
-                    : [buildCustomResult(trimmed)];
-                locationSearchCache.set(lowerQuery, mapped);
-                setSuggestions(mapped);
+            if (response.ok) {
+                const merged = mergeLocationSuggestions({
+                    recentMatches,
+                    remoteResults: response.results,
+                    presetMatches,
+                    limit: MAX_DROPDOWN_RESULTS,
+                });
+                setSuggestions(
+                    merged.length > 0
+                        ? merged
+                        : (allowCustomFallback ? [buildCustomResult(trimmed)] : [])
+                );
+            } else if (localCombined.length > 0) {
+                setSuggestions(localCombined);
             } else {
-                setSuggestions([buildCustomResult(trimmed)]);
+                setSuggestions(allowCustomFallback ? [buildCustomResult(trimmed)] : []);
             }
         } catch (err: any) {
             if (err?.name === 'AbortError' || controller?.signal.aborted) return;
             console.error('Geocoding search error:', err);
             if (seq === suggestSeqRef.current) {
-                setSuggestions([buildCustomResult(trimmed)]);
+                if (localCombined.length > 0) {
+                    setSuggestions(localCombined);
+                } else {
+                    setSuggestions(allowCustomFallback ? [buildCustomResult(trimmed)] : []);
+                }
             }
         } finally {
             if (seq === suggestSeqRef.current && !controller?.signal.aborted) {
@@ -214,33 +261,82 @@ const LocationInput: React.FC<LocationInputProps> = ({
         setShowDropdown(true);
         if (timerRef.current) clearTimeout(timerRef.current);
 
-        if (text.trim().length >= MIN_REMOTE_SEARCH_LENGTH) {
+        const trimmed = text.trim();
+        if (!trimmed) {
+            suggestSeqRef.current++;
+            suggestAbortRef.current?.abort();
+            setLoading(false);
+            setSuggestions([]);
+            return;
+        }
+
+        // Instant zero-network fuzzy match across recent history + local Uttarakhand hubs
+        const { recentMatches, presetMatches, combined } = getInstantFuzzyMatches(
+            trimmed,
+            recentPlacesRef.current
+        );
+
+        if (trimmed.length >= MIN_REMOTE_SEARCH_LENGTH) {
+            const cached = getCachedLocationSuggestions({
+                query: trimmed,
+                field,
+                role,
+                lat: biasCoords?.lat,
+                lng: biasCoords?.lng,
+                limit: MAX_DROPDOWN_RESULTS,
+            });
+            if (cached) {
+                suggestSeqRef.current++;
+                suggestAbortRef.current?.abort();
+                setLoading(false);
+                const mergedCached = mergeLocationSuggestions({
+                    recentMatches,
+                    remoteResults: cached,
+                    presetMatches,
+                    limit: MAX_DROPDOWN_RESULTS,
+                });
+                setSuggestions(
+                    mergedCached.length > 0
+                        ? mergedCached
+                        : (allowCustomFallback ? [buildCustomResult(trimmed)] : [])
+                );
+                return;
+            }
+
+            suggestSeqRef.current++;
+            suggestAbortRef.current?.abort();
+            setLoading(false);
+            setSuggestions(combined);
             timerRef.current = setTimeout(() => {
-                fetchSuggestions(text);
+                fetchRemoteSuggestions(trimmed);
             }, LOCATION_SEARCH_DEBOUNCE_MS);
         } else {
             suggestSeqRef.current++;
             suggestAbortRef.current?.abort();
             setLoading(false);
-            setSuggestions([]);
+            setSuggestions(combined);
         }
     };
 
-    const handleSelect = (item: GeoResult) => {
+    const handleSelect = (item: LocationSuggestion) => {
         if (timerRef.current) clearTimeout(timerRef.current);
         if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
         suggestSeqRef.current++;
         suggestAbortRef.current?.abort();
         setLoading(false);
 
-        // Commit the FULL selected name (e.g. "Bageshwar") to both the parent's
-        // value state AND the displayed input — this is the core fix for the
-        // "typed partial text is submitted instead of selected full name" bug.
-        const selectedName = item.display_name.split(',')[0].trim();
-        onChangeText(selectedName);   // keep input in sync with selected value
-        onSelect(item);               // inform parent with full GeoResult for coords etc.
+        const selectedName = getPrimaryLocationName(item);
+        onChangeText(selectedName);
+        onSelect(item);
 
-        // Clear suggestions and close dropdown immediately after selection
+        if (item.type !== 'custom') {
+            recordRecentLocation(item, effectiveUserId, field)
+                .then(updated => {
+                    setRecentPlaces(updated);
+                })
+                .catch(() => {});
+        }
+
         setSuggestions([]);
         setShowDropdown(false);
         setIsFocused(false);
@@ -248,9 +344,12 @@ const LocationInput: React.FC<LocationInputProps> = ({
         mouseDownOnDropdown.current = false;
     };
 
-    const showPopular = isFocused && value.trim().length < MIN_REMOTE_SEARCH_LENGTH && suggestions.length === 0;
-    const displayList = suggestions.length > 0 ? suggestions : (showPopular ? DEFAULT_POPULAR_LOCATIONS : []);
+    const trimmedValue = value.trim();
+    const showIdleList = isFocused && trimmedValue.length === 0 && suggestions.length === 0;
+    const idleSuggestions = showIdleList ? buildIdleSuggestions(recentPlaces) : [];
+    const displayList = suggestions.length > 0 ? suggestions : idleSuggestions;
     const shouldShow = showDropdown && (displayList.length > 0 || loading);
+    const hasRecentInIdle = idleSuggestions.some(item => item.isRecent);
 
     return (
         <View style={[styles.container, { zIndex: containerZIndex !== undefined ? containerZIndex : 100 }]}>
@@ -263,15 +362,15 @@ const LocationInput: React.FC<LocationInputProps> = ({
                 {
                     backgroundColor: colors.inputFillColor,
                     borderColor: isFocused ? colors.primary : colors.inputBorderColor,
-                    borderWidth: isFocused ? 2 : 1
-                }
+                    borderWidth: isFocused ? 2 : 1,
+                },
             ]}>
                 <TextInput
                     style={[
                         styles.input,
                         { color: colors.textColor },
                         // @ts-ignore
-                        Platform.OS === 'web' && { outlineStyle: 'none', borderWidth: 0 }
+                        Platform.OS === 'web' && { outlineStyle: 'none', borderWidth: 0 },
                     ]}
                     value={value}
                     onChangeText={handleTextChange}
@@ -280,14 +379,13 @@ const LocationInput: React.FC<LocationInputProps> = ({
                         inputFocusedRef.current = true;
                         setIsFocused(true);
                         setShowDropdown(true);
+                        loadRecentLocations(effectiveUserId, field)
+                            .then(items => setRecentPlaces(items))
+                            .catch(() => {});
                     }}
                     onBlur={() => {
                         inputFocusedRef.current = false;
-                        // On web: if the user is pressing a dropdown item (mousedown fired on
-                        // the dropdown container), keep the dropdown open so the click completes.
-                        // The dropdown will be closed inside handleSelect or onMouseUp/Leave.
                         if (mouseDownOnDropdown.current) return;
-                        // Small delay for native touch — gives time for onPress to register
                         scheduleBlurClose(200);
                     }}
                     placeholder={placeholder}
@@ -304,10 +402,9 @@ const LocationInput: React.FC<LocationInputProps> = ({
                         {
                             backgroundColor: colors.cardColor,
                             borderColor: colors.borderColor,
-                            shadowColor: isDark ? '#000' : colors.primary
-                        }
+                            shadowColor: isDark ? '#000' : colors.primary,
+                        },
                     ]}
-                    // Web-only: track mousedown so blur doesn't close dropdown before click fires
                     {...(Platform.OS === 'web' ? {
                         onMouseDown: () => {
                             if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
@@ -329,31 +426,70 @@ const LocationInput: React.FC<LocationInputProps> = ({
                         },
                     } as any : {})}
                 >
-                    {showPopular && (
+                    {showIdleList && (
                         <View style={styles.sectionHeader}>
-                            <Text style={styles.sectionHeaderText}>🔥 POPULAR RECOMMENDATIONS</Text>
+                            <Text style={styles.sectionHeaderText}>
+                                {hasRecentInIdle ? '🕒 RECENT & POPULAR' : '🔥 POPULAR RECOMMENDATIONS'}
+                            </Text>
                         </View>
                     )}
                     <FlatList
                         data={displayList}
                         keyExtractor={(item, index) => item.place_id?.toString() || index.toString()}
-                        renderItem={({ item }) => (
-                            <TouchableOpacity
-                                style={[styles.item, { borderBottomColor: colors.borderColor }]}
-                                onPress={() => handleSelect(item)}>
-                                <View style={styles.itemIconContainer}>
-                                    <Text style={styles.itemIcon}>{suggestions.length > 0 ? '📍' : '✨'}</Text>
-                                </View>
-                                <View style={styles.itemInfo}>
-                                    <Text style={[styles.itemName, { color: colors.textColor }]} numberOfLines={1}>
-                                        {item.display_name.split(',')[0]}
-                                    </Text>
-                                    <Text style={[styles.itemSub, { color: colors.subtextColor }]} numberOfLines={1}>
-                                        {item.display_name.split(',').slice(1, 3).join(',')}
-                                    </Text>
-                                </View>
-                            </TouchableOpacity>
-                        )}
+                        renderItem={({ item }) => {
+                            const segments = getSuggestionHighlightSegments(item, trimmedValue);
+                            const subtitleParts: string[] = [];
+                            const baseSub = item.subtitle || item.display_name.split(',').slice(1, 3).join(',').trim();
+                            if (baseSub) subtitleParts.push(baseSub);
+                            if (item.isRecent) subtitleParts.push('Recent');
+                            if (typeof item.distanceKm === 'number' && Number.isFinite(item.distanceKm)) {
+                                subtitleParts.push(`${item.distanceKm.toFixed(1)} km`);
+                            }
+
+                            const iconEmoji = item.isRecent
+                                ? '🕒'
+                                : (item.type === 'popular' && suggestions.length === 0 ? '✨' : '📍');
+
+                            return (
+                                <TouchableOpacity
+                                    style={[styles.item, { borderBottomColor: colors.borderColor }]}
+                                    onPress={() => handleSelect(item)}>
+                                    <View style={styles.itemIconContainer}>
+                                        <Text style={styles.itemIcon}>{iconEmoji}</Text>
+                                    </View>
+                                    <View style={styles.itemInfo}>
+                                        {segments.length === 1 ? (
+                                            <Text
+                                                style={[
+                                                    styles.itemName,
+                                                    { color: segments[0].highlighted ? colors.primary : colors.textColor },
+                                                    segments[0].highlighted && styles.itemNameHighlighted,
+                                                ]}
+                                                numberOfLines={1}
+                                            >
+                                                {segments[0].text}
+                                            </Text>
+                                        ) : (
+                                            <Text style={[styles.itemName, { color: colors.textColor }]} numberOfLines={1}>
+                                                {segments.map((seg, idx) => (
+                                                    <Text
+                                                        key={idx}
+                                                        style={seg.highlighted ? [styles.itemNameHighlighted, { color: colors.primary }] : undefined}
+                                                    >
+                                                        {seg.text}
+                                                    </Text>
+                                                ))}
+                                            </Text>
+                                        )}
+                                        {subtitleParts.length > 0 && (
+                                            <Text style={[styles.itemSub, { color: colors.subtextColor }]} numberOfLines={1}>
+                                                {subtitleParts.join(' · ')}
+                                            </Text>
+                                        )}
+                                    </View>
+                                </TouchableOpacity>
+                            );
+                        }}
                         style={{ maxHeight: 250 }}
                         keyboardShouldPersistTaps="always"
                     />
@@ -362,9 +498,6 @@ const LocationInput: React.FC<LocationInputProps> = ({
         </View>
     );
 };
-
-
-
 
 const styles = StyleSheet.create({
     container: {
@@ -375,7 +508,7 @@ const styles = StyleSheet.create({
         ...FORM_LABEL_TYPOGRAPHY,
         marginBottom: 8,
     },
-    spacer6: { height: 0 }, // Handled by marginBottom in label
+    spacer6: { height: 0 },
     inputWrapper: {
         flexDirection: 'row',
         alignItems: 'center',
@@ -443,6 +576,9 @@ const styles = StyleSheet.create({
     itemName: {
         fontSize: 14,
         fontWeight: '600',
+    },
+    itemNameHighlighted: {
+        fontWeight: '800',
     },
     itemSub: {
         fontSize: 11,

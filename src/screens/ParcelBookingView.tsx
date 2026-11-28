@@ -21,6 +21,8 @@ import Icon from 'react-native-vector-icons/Ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { API_BASE } from '../apiConfig';
 import LocationInput from '../components/LocationInput';
+import { searchLocationSuggestions } from '../services/locationSearch';
+import { parseValidCoordinates } from '../utils/fuzzyLocation';
 import { apiRequest, getAuthSessionGeneration } from '../utils/api';
 import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../utils/json';
 import { uploadDocumentFile, notify } from '../utils/documentUpload';
@@ -646,6 +648,10 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                 onChangeText={setDropLocation}
                 onSelect={(res) => setDropLocation(res.display_name)}
                 labelColor={colors.subtextColor}
+                field="landmark"
+                role="parceller"
+                userId={user?.id}
+                biasCoords={pickupCoords ? { lat: pickupCoords[0], lng: pickupCoords[1] } : null}
             />
 
             <View style={styles.spacer16} />
@@ -902,10 +908,14 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                             }}
                             onSelect={(res) => {
                                 setPickup(res.display_name);
-                                setPickupCoords([parseFloat(res.lat), parseFloat(res.lon)]);
+                                const coords = res.type !== 'custom' ? parseValidCoordinates(res.lat, res.lon) : null;
+                                setPickupCoords(coords ? [coords.lat, coords.lng] : null);
                             }}
                             labelColor={pickupLabelColor}
                             containerZIndex={3000}
+                            field="pickup"
+                            role="parceller"
+                            userId={user?.id}
                         />
 
                         <View style={styles.spacer14} />
@@ -921,10 +931,15 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                             }}
                             onSelect={(res) => {
                                 setDropoff(res.display_name);
-                                setDropoffCoords([parseFloat(res.lat), parseFloat(res.lon)]);
+                                const coords = res.type !== 'custom' ? parseValidCoordinates(res.lat, res.lon) : null;
+                                setDropoffCoords(coords ? [coords.lat, coords.lng] : null);
                             }}
                             labelColor={dropoffLabelColor}
                             containerZIndex={2000}
+                            field="dropoff"
+                            role="parceller"
+                            userId={user?.id}
+                            biasCoords={pickupCoords ? { lat: pickupCoords[0], lng: pickupCoords[1] } : null}
                         />
 
                         <View style={styles.spacer14} />
@@ -1023,31 +1038,37 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                             const abort = createRequestAbort(12000);
                             try {
                                 if (!pCoords) {
-                                    const res = await apiRequest(
-                                        `/api/location/search?q=${encodeURIComponent(pickup.trim() + ', Uttarakhand, India')}`,
-                                        { signal: abort.signal },
-                                        logout
-                                    );
-                                    if (res.ok) {
-                                        const data = await parseJsonSafe<any[]>(res);
-                                        if (data && data.length > 0) {
-                                            pCoords = [parseFloat(data[0].lat), parseFloat(data[0].lon)];
-                                            if (isMountedRef.current) setPickupCoords(pCoords);
-                                        }
+                                    const res = await searchLocationSuggestions({
+                                        query: pickup.trim(),
+                                        field: 'pickup',
+                                        role: 'parceller',
+                                        limit: 1,
+                                        signal: abort.signal,
+                                        logout,
+                                    });
+                                    const first = res.ok ? res.results[0] : undefined;
+                                    const coords = first ? parseValidCoordinates(first.lat, first.lon) : null;
+                                    if (coords) {
+                                        pCoords = [coords.lat, coords.lng];
+                                        if (isMountedRef.current) setPickupCoords(pCoords);
                                     }
                                 }
                                 if (!dCoords) {
-                                    const res = await apiRequest(
-                                        `/api/location/search?q=${encodeURIComponent(dropoff.trim() + ', Uttarakhand, India')}`,
-                                        { signal: abort.signal },
-                                        logout
-                                    );
-                                    if (res.ok) {
-                                        const data = await parseJsonSafe<any[]>(res);
-                                        if (data && data.length > 0) {
-                                            dCoords = [parseFloat(data[0].lat), parseFloat(data[0].lon)];
-                                            if (isMountedRef.current) setDropoffCoords(dCoords);
-                                        }
+                                    const res = await searchLocationSuggestions({
+                                        query: dropoff.trim(),
+                                        field: 'dropoff',
+                                        role: 'parceller',
+                                        lat: pCoords?.[0],
+                                        lng: pCoords?.[1],
+                                        limit: 1,
+                                        signal: abort.signal,
+                                        logout,
+                                    });
+                                    const first = res.ok ? res.results[0] : undefined;
+                                    const coords = first ? parseValidCoordinates(first.lat, first.lon) : null;
+                                    if (coords) {
+                                        dCoords = [coords.lat, coords.lng];
+                                        if (isMountedRef.current) setDropoffCoords(dCoords);
                                     }
                                 }
 

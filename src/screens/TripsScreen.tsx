@@ -15,6 +15,8 @@ import { useVisibilityPolling } from '../utils/polling';
 import Icon from 'react-native-vector-icons/Ionicons';
 import TrackPackageView from '../components/TrackPackageView';
 import { startDriverTracking } from '../modern_map/services/socket';
+import { searchLocationSuggestions } from '../services/locationSearch';
+import { parseValidCoordinates } from '../utils/fuzzyLocation';
 
 interface Booking {
     id: string;
@@ -37,12 +39,11 @@ const KNOWN_LOCATIONS: Record<string, { lat: string; lon: string }> = {
 const geocodeLocation = async (name: string, signal?: AbortSignal): Promise<{ lat: string; lon: string } | null> => {
     const key = name.toLowerCase().trim();
     if (KNOWN_LOCATIONS[key]) return KNOWN_LOCATIONS[key];
-    const query = `${name}, Uttarakhand, India`;
-    const res = await fetch(`https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=json&limit=1`, { signal });
-    if (!res.ok) return null;
-    const data = await parseJsonSafe<any[]>(res);
-    if (!data || data.length === 0) return null;
-    return { lat: data[0].lat, lon: data[0].lon };
+    const res = await searchLocationSuggestions({ query: name.trim(), limit: 1, signal });
+    const first = res.ok ? res.results[0] : undefined;
+    const coords = first ? parseValidCoordinates(first.lat, first.lon) : null;
+    if (!coords) return null;
+    return { lat: coords.latStr, lon: coords.lonStr };
 };
 
 const DistanceDisplay = ({ pickup, dropoff, color }: { pickup?: string, dropoff?: string, color: string }) => {

@@ -92,7 +92,7 @@ jest.mock('../src/components/BackButton', () => () => null);
 jest.mock('../src/components/RaahiLogo', () => () => null);
 jest.mock('../src/components/AdminChart', () => () => null);
 
-import LocationInput, { _resetLocationSearchCacheForTests } from '../src/components/LocationInput';
+import LocationInput, { _resetLocationSearchCacheForTests, _resetRecentLocationsForTests } from '../src/components/LocationInput';
 import RequestsOverlay from '../src/screens/RequestsOverlay';
 import ChatScreen, { CHAT_POLL_ACTIVE_MS, CHAT_POLL_IDLE_MS, CHAT_POLL_WARM_MS, getNextChatPollIntervalMs } from '../src/screens/ChatScreen';
 import AdminDashboardScreen from '../src/screens/admin/AdminDashboardScreen';
@@ -127,6 +127,7 @@ describe('Frontend Scalability & Caching Optimizations', () => {
     beforeEach(() => {
         jest.clearAllMocks();
         _resetLocationSearchCacheForTests();
+        _resetRecentLocationsForTests();
         mockCurrentUser = {
             id: 'user-1',
             name: 'Test Traveler',
@@ -246,22 +247,26 @@ describe('Frontend Scalability & Caching Optimizations', () => {
         });
         expect(mockApiRequest).not.toHaveBeenCalled();
 
-        // Built-in local town match requires zero network calls
+        // Built-in local town match renders instantly before debounce with zero network calls
         await act(async () => {
             input.props.onChangeText('Almora');
-            jest.advanceTimersByTime(450);
             await flushMicrotasks();
         });
         expect(mockApiRequest).not.toHaveBeenCalled();
+        expect(
+            activeRenderer!.root.findAllByType(TouchableOpacity).some(btn =>
+                btn.findAll(n => n.props?.children === 'Almora').length > 0
+            )
+        ).toBe(true);
 
         // Non-preset place >= 2 chars calls /api/location/search once after debounce
         await act(async () => {
             input.props.onChangeText('Champawat');
-            jest.advanceTimersByTime(380);
+            jest.advanceTimersByTime(300);
             await flushMicrotasks();
         });
         expect(mockApiRequest).toHaveBeenCalledTimes(1);
-        expect(mockApiRequest.mock.calls[0][0]).toContain('/api/location/search?q=');
+        expect(mockApiRequest.mock.calls[0][0]).toContain('/api/location/search?q=Champawat');
 
         // Selecting suggestion never calls removed /api/locations/record endpoint
         const optionBtn = activeRenderer!.root.findAllByType(TouchableOpacity).find(btn =>
