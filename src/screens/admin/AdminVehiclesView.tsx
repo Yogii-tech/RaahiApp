@@ -6,6 +6,7 @@ import { downloadCSV } from '../../utils/exportUtils';
 import { Driver } from './AdminDriversView';
 import { parseJsonSafe } from '../../utils/json';
 import { useAdminCache } from '../../utils/adminCache';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 export default function AdminVehiclesView({ token, searchQuery = '', isDark }: { token: string; searchQuery?: string; isDark: boolean }) {
     const [vehicles, setVehicles] = useState<Driver[]>([]);
@@ -96,14 +97,15 @@ export default function AdminVehiclesView({ token, searchQuery = '', isDark }: {
     const rejectedCount = vehicles.filter(v => getNormalizedStatus(v.verificationStatus) === 'rejected').length;
 
     const filteredVehicles = vehicles.filter(v => {
-        const q = searchQuery.toLowerCase();
-        const matchesSearch =
-            v.id?.toLowerCase().includes(q) ||
-            v.phone?.toLowerCase().includes(q) ||
-            v.vehicleName?.toLowerCase().includes(q) ||
-            v.vehicleNumber?.toLowerCase().includes(q) ||
-            v.name?.toLowerCase().includes(q) ||
-            v.vehicleType?.toLowerCase().includes(q);
+        const matchesSearch = matchesAdminFuzzySearch(searchQuery, [
+            v.id,
+            v.phone,
+            v.vehicleName,
+            v.vehicleNumber,
+            v.name,
+            v.vehicleType,
+            v.location,
+        ]);
 
         const status = getNormalizedStatus(v.verificationStatus);
         if (activeFilter === 'verified') return matchesSearch && status === 'verified';

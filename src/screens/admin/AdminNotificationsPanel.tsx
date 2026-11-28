@@ -23,6 +23,7 @@ import {
   resolveAdminTargetView,
   resolveNotificationCategory,
 } from '../../utils/adminNotifications';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 export interface AdminThemePalette {
   bg: string;
@@ -374,7 +375,7 @@ export const AdminNotificationsView: React.FC<AdminNotificationsViewProps> = ({
   }, [notifications]);
 
   const filteredNotifications = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchQuery.trim();
     return notifications.filter((n) => {
       if (selectedFilter === 'unread' && n.read) return false;
       if (selectedFilter !== 'all' && selectedFilter !== 'unread') {
@@ -386,13 +387,13 @@ export const AdminNotificationsView: React.FC<AdminNotificationsViewProps> = ({
         if (cat !== selectedFilter) return false;
       }
       if (!q) return true;
-      const metaText = n.metadata ? Object.values(n.metadata).join(' ').toLowerCase() : '';
-      return (
-        n.title.toLowerCase().includes(q) ||
-        n.message.toLowerCase().includes(q) ||
-        n.type.toLowerCase().includes(q) ||
-        metaText.includes(q)
-      );
+      const metaText = n.metadata
+        ? Object.values(n.metadata)
+            .filter((v) => v !== null && v !== undefined)
+            .map((v) => String(v))
+            .join(' ')
+        : '';
+      return matchesAdminFuzzySearch(q, [n.title, n.message, n.type, metaText]);
     });
   }, [notifications, selectedFilter, searchQuery]);
 

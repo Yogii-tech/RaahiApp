@@ -5,6 +5,7 @@ import { API_BASE } from '../../apiConfig';
 import { useAuth } from '../../context/AuthContext';
 import { parseJsonSafe } from '../../utils/json';
 import { useAdminCache } from '../../utils/adminCache';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 interface ParcelStats {
      total: number;
@@ -140,13 +141,14 @@ export default function AdminParcelsDetailView({ isDark, searchQuery = '' }: { i
           );
      }
 
-     const q = searchQuery.toLowerCase();
      const filteredParcels = parcels.filter(p =>
-          (p.sender || '').toLowerCase().includes(q) ||
-          (p.recipient || '').toLowerCase().includes(q) ||
-          (p.pickup || '').toLowerCase().includes(q) ||
-          (p.dropoff || '').toLowerCase().includes(q) ||
-          (p.id || '').toLowerCase().includes(q)
+          matchesAdminFuzzySearch(searchQuery, [
+               p.sender,
+               p.recipient,
+               p.pickup,
+               p.dropoff,
+               p.id,
+          ])
      );
 
      const listHeader = (

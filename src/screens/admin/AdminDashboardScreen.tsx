@@ -703,7 +703,7 @@ export default function AdminDashboardScreen() {
                             onSendTestPush={handleSendTestPush}
                         />
                     )}
-                    {activeView === 'reports' && <AdminReportsView token={safeToken} />}
+                    {activeView === 'reports' && <AdminReportsView token={safeToken} searchQuery={searchQuery} />}
                     {activeView === 'audit_logs' && (
                         <AdminAuditLogsView isDark={isDark} searchQuery={searchQuery} />
                     )}

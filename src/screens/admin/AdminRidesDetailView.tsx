@@ -6,6 +6,7 @@ import { API_BASE } from '../../apiConfig';
 import { useAuth } from '../../context/AuthContext';
 import { parseJsonSafe } from '../../utils/json';
 import { useAdminCache } from '../../utils/adminCache';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 interface RideRow {
      id: string;
@@ -136,9 +137,11 @@ export default function AdminRidesDetailView({ isDark, searchQuery = '', initial
      }, [fetchData]);
 
      const filteredRides = rides.filter(r => {
-          const matchesSearch = (r.id || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-               (r.driver || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-               (r.route || '').toLowerCase().includes(searchQuery.toLowerCase());
+          const matchesSearch = matchesAdminFuzzySearch(searchQuery, [
+               r.id,
+               r.driver,
+               r.route,
+          ]);
           const matchesTab = selectedTab === 'all' || r.status === selectedTab;
           return matchesSearch && matchesTab;
      });

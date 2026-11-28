@@ -5,6 +5,7 @@ import { API_BASE } from '../../apiConfig';
 import { useAuth } from '../../context/AuthContext';
 import { parseJsonSafe } from '../../utils/json';
 import { useAdminCache } from '../../utils/adminCache';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 interface RouteRow {
      id: string;
@@ -106,9 +107,11 @@ export default function AdminRoutesDetailView({ isDark, searchQuery = '' }: { is
      }, [fetchData]);
 
      const filteredRoutes = routes.filter(r =>
-          (r.route || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-          (r.topDriver || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-          (r.id || '').toLowerCase().includes(searchQuery.toLowerCase())
+          matchesAdminFuzzySearch(searchQuery, [
+               r.route,
+               r.topDriver,
+               r.id,
+          ])
      );
 
      // Derived stats matching filtered routes

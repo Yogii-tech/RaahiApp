@@ -6,6 +6,7 @@ import { useAuth } from '../../context/AuthContext';
 import { confirmAction, notify } from '../../utils/notify';
 import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../../utils/json';
 import { useAdminCache } from '../../utils/adminCache';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 interface UserStats {
      total: number;
@@ -141,9 +142,12 @@ export default function AdminVisitorsDetailView({ isDark, searchQuery = '' }: { 
      }
 
      const filteredUsers = users.filter(u =>
-          u.name?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          u.phone?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          u.id?.toLowerCase().includes(searchQuery.toLowerCase())
+          matchesAdminFuzzySearch(searchQuery, [
+               u.name,
+               u.phone,
+               u.id,
+               u.role,
+          ])
      );
 
      const executeCleanupIncomplete = async () => {

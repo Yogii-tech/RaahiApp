@@ -6,6 +6,7 @@ import { downloadCSV } from '../../utils/exportUtils';
 import { notify } from '../../utils/notify';
 import { parseJsonSafe } from '../../utils/json';
 import { useAdminCache } from '../../utils/adminCache';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 interface FinancialTransaction {
     id: string;
@@ -129,10 +130,11 @@ export default function AdminFinanceView({ token: _token, searchQuery = '', isDa
     const pendingSettlements = transactions.filter(t => t.status === 'pending').reduce((acc, curr) => acc + curr.netPayout, 0);
 
     const filteredTx = transactions.filter(t => {
-        const matchesSearch =
-            t.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            t.driverName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            t.rideId.toLowerCase().includes(searchQuery.toLowerCase());
+        const matchesSearch = matchesAdminFuzzySearch(searchQuery, [
+            t.id,
+            t.driverName,
+            t.rideId,
+        ]);
 
         if (activeTab === 'settled') return matchesSearch && t.status === 'settled';
         if (activeTab === 'pending') return matchesSearch && t.status === 'pending';

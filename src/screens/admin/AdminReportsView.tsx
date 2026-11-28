@@ -4,6 +4,7 @@ import { API_BASE } from '../../apiConfig';
 import { useAuth } from '../../context/AuthContext';
 import { notify } from '../../utils/notify';
 import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../../utils/json';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 const REPORTS = [
     { label: 'Daily Bookings', type: 'daily_bookings', icon: '📋' },
@@ -11,7 +12,7 @@ const REPORTS = [
     { label: 'Driver Payouts', type: 'payouts', icon: '🚗' },
 ];
 
-export default function AdminReportsView({ token: _token }: { token: string }) {
+export default function AdminReportsView({ token: _token, searchQuery = '' }: { token: string; searchQuery?: string }) {
     const [downloadingReport, setDownloadingReport] = useState<string | null>(null);
     const { fetchWithAuth } = useAuth();
     const fetchWithAuthRef = useRef(fetchWithAuth);
@@ -28,6 +29,10 @@ export default function AdminReportsView({ token: _token }: { token: string }) {
             abortRef.current?.abort();
         };
     }, []);
+
+    const filteredReports = REPORTS.filter(report =>
+        matchesAdminFuzzySearch(searchQuery, [report.label, report.type]),
+    );
 
     const handleDownload = async (type: string, label: string) => {
         if (downloadingReport) return;
@@ -72,7 +77,9 @@ export default function AdminReportsView({ token: _token }: { token: string }) {
             <Text style={styles.sectionLabel}>MANAGEMENT HUB</Text>
             <Text style={[styles.pageTitle, isMobile && { fontSize: 24, marginBottom: 20 }]}>Reports</Text>
             <View style={styles.cardsRow}>
-                {REPORTS.map(report => {
+                {filteredReports.length === 0 ? (
+                    <Text style={{ color: '#9CA3AF', fontSize: 14 }}>No reports match your search.</Text>
+                ) : filteredReports.map(report => {
                     const isDownloading = downloadingReport === report.type;
                     const isBusy = downloadingReport !== null;
                     return (

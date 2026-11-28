@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { View, Text, StyleSheet, FlatList, TouchableOpacity, useWindowDimensions } from 'react-native';
 import { downloadCSV } from '../../utils/exportUtils';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 interface AuditLogEntry {
     id: string;
@@ -60,11 +61,14 @@ export default function AdminAuditLogsView({ isDark, searchQuery = '' }: { isDar
     };
 
     const filteredLogs = MOCK_LOGS.filter(log => {
-        const matchesSearch =
-            log.actor.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            log.action.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            log.target.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            log.ip.includes(searchQuery);
+        const matchesSearch = matchesAdminFuzzySearch(searchQuery, [
+            log.actor,
+            log.action,
+            log.target,
+            log.ip,
+            log.id,
+            log.category,
+        ]);
         const matchesCategory = activeCategory === 'all' || log.category === activeCategory;
         const matchesSeverity = activeSeverity === 'all' || log.severity === activeSeverity;
         return matchesSearch && matchesCategory && matchesSeverity;

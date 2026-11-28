@@ -9,6 +9,7 @@ import { downloadCSV } from '../../utils/exportUtils';
 import { notify } from '../../utils/notify';
 import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../../utils/json';
 import { useAdminCache } from '../../utils/adminCache';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 interface Booking {
     id: string;
@@ -211,15 +212,14 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
     };
 
     const filteredBookings = bookings.filter(b => {
-        const search = searchQuery.toLowerCase();
-        const matchesSearch = (
-            b.passengerName?.toLowerCase().includes(search) ||
-            b.passengerPhone?.toLowerCase().includes(search) ||
-            b.driverName?.toLowerCase().includes(search) ||
-            b.bookingId?.toLowerCase().includes(search) ||
-            b.id?.toLowerCase().includes(search) ||
-            b.ride?.toLowerCase().includes(search)
-        );
+        const matchesSearch = matchesAdminFuzzySearch(searchQuery, [
+            b.passengerName,
+            b.passengerPhone,
+            b.driverName,
+            b.bookingId,
+            b.id,
+            b.ride,
+        ]);
         const normalizedStatus = (b.status || 'pending').toLowerCase();
         const matchesStatus = statusFilter === 'all' || normalizedStatus === statusFilter;
         return matchesSearch && matchesStatus;

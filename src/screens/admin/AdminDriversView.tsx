@@ -9,6 +9,7 @@ import { downloadCSV } from '../../utils/exportUtils';
 import { notify } from '../../utils/notify';
 import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../../utils/json';
 import { useAdminCache } from '../../utils/adminCache';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 import {
     MIN_REQUIRED_DRIVER_DOCS,
     TOTAL_DRIVER_DOC_SLOTS,
@@ -375,13 +376,14 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
     const rejectedCount = drivers.filter(d => d.verificationStatus === 'rejected').length;
 
     const filteredDrivers = drivers.filter(d => {
-        const q = searchQuery.toLowerCase();
-        const matchesSearch =
-            d.id?.toLowerCase().includes(q) ||
-            d.name?.toLowerCase().includes(q) ||
-            d.phone?.toLowerCase().includes(q) ||
-            d.vehicleNumber?.toLowerCase().includes(q) ||
-            d.location?.toLowerCase().includes(q);
+        const matchesSearch = matchesAdminFuzzySearch(searchQuery, [
+            d.id,
+            d.name,
+            d.phone,
+            d.vehicleNumber,
+            d.location,
+            d.vehicleName,
+        ]);
 
         const status = d.verificationStatus || 'pending';
         if (activeFilter === 'pending') return matchesSearch && status === 'pending';
