@@ -12,13 +12,19 @@ import {
     ScrollView,
 } from 'react-native';
 import { useAuth } from '../context/AuthContext';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '../context/ThemeContext';
 import { useLanguage } from '../context/LanguageContext';
 import { API_BASE } from '../apiConfig';
 import { refreshAuthToken } from '../utils/api';
+import { parseJsonSafe, getApiErrorMessage } from '../utils/json';
 import { pickAndUploadDocument } from '../utils/documentUpload';
+import { DriverKycDocsCard } from '../components/DriverKycDocsCard';
+import { validateMinimumDriverDocs } from '../utils/driverDocuments';
 import Icon from 'react-native-vector-icons/Ionicons';
 import { pushSubViewHistory, popSubViewHistory, useBrowserBack } from '../utils/browserHistory';
+import BackButton from '../components/BackButton';
+import ScreenHeader from '../components/ScreenHeader';
 
 export type LoginStep =
     | 'phone'
@@ -115,6 +121,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
         refreshToken: string | null;
         user: any;
     } | null>(null);
+    const dismissingDocModalRef = useRef(false);
     const { token, refreshToken, user, setAuth } = useAuth();
     const { colors, isDark } = useTheme();
     const { t } = useLanguage();
@@ -293,7 +300,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
 
     // Force user into completing profile once on resuming an incomplete session
     useEffect(() => {
-        if (!token || !user || (user.name && user.role)) {
+        if (!token || !user || user.role === 'admin' || (user.name && user.role)) {
             hasResumedIncompleteSessionRef.current = false;
             return;
         }
@@ -397,16 +404,20 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
             const response = await fetch(`${API_BASE}/api/auth/firebase-verify`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
                 body: JSON.stringify({
                     id_token: idToken,
                     phone_number: phoneNumber.trim()
                 }),
             });
-            const data = await response.json();
-            if (!response.ok) { setAuthError(data.error || 'Invalid OTP code.'); return; }
-            setAdminTempToken(data.token || null);
+            const data = await parseJsonSafe(response);
+            if (!response.ok || !data?.token) {
+                setAuthError(getApiErrorMessage(data, 'Invalid OTP code.', response));
+                return;
+            }
+            setAdminTempToken(data.token);
             setAdminTempRefreshToken(data.refresh_token || null);
-            setAdminTempUser(data.user);
+            setAdminTempUser(data.user || { id: '', phone_number: phoneNumber.trim(), name: '', role: '' });
             setAuthError(null);
             navigateToStep('admin_secret');
         } catch (fbErr: any) {
@@ -415,24 +426,44 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
     };
 
     const handleAdminPromote = async () => {
+        if (loading) return;
         setAuthError(null);
-        if (!adminSecretKey.trim()) { setAuthError('Please enter the admin secret key.'); return; }
+        const trimmedKey = adminSecretKey.trim();
+        if (!trimmedKey) { setAuthError('Please enter the admin secret key.'); return; }
+        if (!adminTempToken) {
+            setAuthError('OTP verification session expired. Please verify your OTP again.');
+            return;
+        }
         setLoading(true);
         try {
             const promoteRes = await fetch(`${API_BASE}/api/auth/promote-admin`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${adminTempToken}` },
-                body: JSON.stringify({ secret_key: adminSecretKey.trim() }),
+                credentials: 'include',
+                body: JSON.stringify({ secret_key: trimmedKey }),
             });
-            const promoteData = await promoteRes.json();
+            const promoteData = await parseJsonSafe(promoteRes);
             if (!promoteRes.ok) {
-                setAuthError(promoteData.error || 'Invalid secret key.');
+                setAuthError(getApiErrorMessage(promoteData, 'Invalid secret key.', promoteRes));
                 return;
             }
-            await setAuth(adminTempToken, adminTempRefreshToken, { ...adminTempUser, role: 'admin' });
+            const finalToken = promoteData?.token || adminTempToken;
+            const finalRefresh = promoteData?.refresh_token ?? adminTempRefreshToken;
+            if (!finalToken) {
+                setAuthError('Session token missing. Please verify your OTP again.');
+                return;
+            }
+            const mergedUser = { ...(adminTempUser || {}), ...(promoteData?.user || {}), role: 'admin' };
+            const finalUser = {
+                ...mergedUser,
+                name: typeof mergedUser.name === 'string' && mergedUser.name.trim()
+                    ? mergedUser.name.trim()
+                    : 'Admin',
+            };
+            await setAuth(finalToken, finalRefresh, finalUser);
             onAuthenticated();
-        } catch {
-            setAuthError('Promotion failed. Please check secret key.');
+        } catch (err: any) {
+            setAuthError(err?.message || 'Promotion failed. Please check secret key.');
         } finally { setLoading(false); }
     };
 
@@ -463,10 +494,21 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                 }),
             });
 
-            const data = await response.json();
+            const data = await parseJsonSafe(response);
 
-            if (!response.ok) {
-                setAuthError(data.error || 'Backend token verification failed.');
+            if (!response.ok || !data?.user) {
+                setAuthError(getApiErrorMessage(data, 'Backend token verification failed.', response));
+                return;
+            }
+
+            if (data.user.role === 'admin') {
+                await setAuth(data.token, data.refresh_token, {
+                    ...data.user,
+                    name: typeof data.user.name === 'string' && data.user.name.trim()
+                        ? data.user.name.trim()
+                        : 'Admin',
+                });
+                onAuthenticated();
                 return;
             }
 
@@ -520,7 +562,14 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                 () => setLoading(false),
                 {
                     refreshToken: tempRefreshToken,
-                    onTokenRefreshed: (newToken: string) => setTempToken(newToken),
+                    onTokenRefreshed: async (newToken: string, newRefreshToken?: string | null) => {
+                        setTempToken(newToken);
+                        const rotatedRefresh =
+                            newRefreshToken ?? (await AsyncStorage.getItem('auth_refresh_token').catch(() => null));
+                        if (rotatedRefresh) {
+                            setTempRefreshToken(rotatedRefresh);
+                        }
+                    },
                 },
             ).then(url => {
                 if (url) {
@@ -541,15 +590,17 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                             const trimmed = url ? url.trim() : '';
                             const finalUrl = /^https?:\/\//i.test(trimmed)
                                 ? trimmed
-                                : 'https://via.placeholder.com/600x400.png?text=Document+Uploaded';
+                                : `https://via.placeholder.com/600x400.png?text=${encodeURIComponent(type)}`;
                             setVehicleDocs(prev => ({ ...prev, [type]: finalUrl }));
                         }
 
                     }
                 ],
                 'plain-text',
-                'https://via.placeholder.com/600x400.png?text=Document+Uploaded'
+                `https://via.placeholder.com/600x400.png?text=${encodeURIComponent(type)}`
             );
+        } else {
+            setAuthError('Document upload is currently supported on web browsers.');
         }
     };
 
@@ -557,7 +608,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
         if (loading) return;
         setAuthError(null);
         let activeToken = tempToken || token;
-        const activeRefreshToken = tempRefreshToken || refreshToken;
+        let activeRefreshToken = tempRefreshToken || refreshToken;
 
         let parsedSeats = 0;
         if (role === 'driver') {
@@ -570,8 +621,9 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                 setAuthError('Please enter a valid number of seats (at least 1).');
                 return;
             }
-            if (!vehicleDocs.dl || !vehicleDocs.rc || !vehicleDocs.pollution || !vehicleDocs.image) {
-                setAuthError(t('login.uploadError') || 'Please upload all required vehicle documents.');
+            const docValidationError = validateMinimumDriverDocs(vehicleDocs);
+            if (docValidationError) {
+                setAuthError(docValidationError);
                 return;
             }
         }
@@ -589,11 +641,11 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                     vehicle_type: vehicleDocs.type,
                     seats: parsedSeats,
                     vehicle_number: vehicleDocs.number,
-                    dl_url: vehicleDocs.dl,
-                    rc_url: vehicleDocs.rc,
-                    pollution_url: vehicleDocs.pollution,
-                    vehicle_image_url: vehicleDocs.image,
-                    ownership_url: vehicleDocs.ownership,
+                    dl_url: vehicleDocs.dl.trim(),
+                    rc_url: vehicleDocs.rc.trim(),
+                    pollution_url: vehicleDocs.pollution.trim(),
+                    vehicle_image_url: vehicleDocs.image.trim(),
+                    ownership_url: vehicleDocs.ownership.trim(),
                     seating_layout: vehicleDocs.layout
                 };
             }
@@ -615,6 +667,11 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                 if (refreshed) {
                     activeToken = refreshed;
                     setTempToken(refreshed);
+                    const rotatedRefresh = await AsyncStorage.getItem('auth_refresh_token').catch(() => null);
+                    if (rotatedRefresh) {
+                        activeRefreshToken = rotatedRefresh;
+                        setTempRefreshToken(rotatedRefresh);
+                    }
                     response = await sendProfileUpdate(refreshed);
                 }
             }
@@ -641,7 +698,8 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                     onAuthenticated();
                 }
             } else {
-                setAuthError(t('login.failProfile') || 'Failed to update profile. Please try again.');
+                const errData = await parseJsonSafe(response);
+                setAuthError(getApiErrorMessage(errData, t('login.failProfile') || 'Failed to update profile. Please try again.', response));
             }
         } catch {
             setAuthError(t('login.connectionError') || 'Network error updating profile.');
@@ -651,16 +709,25 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
     };
 
     const handleDismissDocSubmitted = useCallback(async () => {
-        if (pendingDriverAuth) {
-            await setAuth(
-                pendingDriverAuth.token,
-                pendingDriverAuth.refreshToken,
-                pendingDriverAuth.user,
-            );
-            setPendingDriverAuth(null);
+        if (dismissingDocModalRef.current) return;
+        dismissingDocModalRef.current = true;
+        try {
+            if (pendingDriverAuth) {
+                await setAuth(
+                    pendingDriverAuth.token,
+                    pendingDriverAuth.refreshToken,
+                    pendingDriverAuth.user,
+                );
+                setPendingDriverAuth(null);
+            }
+            setShowDocSubmittedModal(false);
+            onAuthenticated();
+        } catch (err) {
+            console.error('Failed to finalize driver auth:', err);
+            setAuthError('Failed to save session. Please try again.');
+        } finally {
+            dismissingDocModalRef.current = false;
         }
-        setShowDocSubmittedModal(false);
-        onAuthenticated();
     }, [pendingDriverAuth, setAuth, onAuthenticated]);
 
     useBrowserBack(showDocSubmittedModal, () => {
@@ -770,16 +837,15 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                     showsVerticalScrollIndicator={false}>
 
                     {/* Header */}
-                    <View style={[kycStyles.pageHeader, { backgroundColor: colors.primary }]}>
-                        <TouchableOpacity onPress={() => handleBackStep('driver_consent')} style={kycStyles.backBtn}>
-                            <Text style={{ color: '#fff', fontSize: 22, lineHeight: 26 }}>←</Text>
-                        </TouchableOpacity>
-                        <View style={{ flex: 1, alignItems: 'center' }}>
-                            <Text style={kycStyles.pageHeaderTitle}>Driver KYC</Text>
-                            <Text style={kycStyles.pageHeaderSub}>Vehicle & Document Verification</Text>
-                        </View>
-                        <View style={{ width: 40 }} />
-                    </View>
+                    <ScreenHeader
+                        title="Driver KYC"
+                        subtitle="Vehicle & Document Verification"
+                        onBack={() => handleBackStep('driver_consent')}
+                        backIconName="arrow-back"
+                        tone="primary"
+                        align="center"
+                        style={kycStyles.pageHeader}
+                    />
 
                     <View style={{ paddingHorizontal: 20, paddingTop: 24 }}>
 
@@ -895,67 +961,14 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                         </View>
 
                         {/* Section 3: Documents */}
-                        <View style={[kycStyles.card, { backgroundColor: isDark ? '#1E293B' : '#FFFFFF' }]}>
-                            <View style={kycStyles.cardHeader}>
-                                <Text style={kycStyles.cardIcon}>📋</Text>
-                                <Text style={[kycStyles.cardTitle, { color: colors.textColor }]}>Required Documents</Text>
-                            </View>
-                            <Text style={{ color: isDark ? '#64748B' : '#94A3B8', fontSize: 12, marginBottom: 16 }}>
-                                All documents must be clear and legible. Accepted: JPG, PNG, PDF
-                            </Text>
-
-                            {[
-                                { key: 'dl', icon: '🪪', label: 'Driving License', sub: 'Front and back of your DL', required: true },
-                                { key: 'rc', icon: '📄', label: 'RC Book', sub: 'Vehicle Registration Certificate', required: true },
-                                { key: 'pollution', icon: '🌿', label: 'Pollution Certificate', sub: 'Valid PUC Certificate', required: true },
-                                { key: 'image', icon: '📷', label: 'Vehicle Photo', sub: 'Number plate must be clearly visible', required: true },
-                                { key: 'ownership', icon: '📝', label: 'Ownership Proof', sub: 'Any document establishing owner-vehicle relation', required: false },
-                            ].map(doc => {
-                                const isUploaded = !!(vehicleDocs as any)[doc.key];
-                                return (
-                                    <TouchableOpacity
-                                        key={doc.key}
-                                        style={[
-                                            kycStyles.docRow,
-                                            {
-                                                backgroundColor: isUploaded
-                                                    ? (isDark ? 'rgba(34,197,94,0.1)' : '#F0FDF4')
-                                                    : (isDark ? '#0F172A' : '#F8FAFC'),
-                                                borderColor: isUploaded
-                                                    ? '#22C55E'
-                                                    : (isDark ? '#334155' : '#E2E8F0'),
-                                            },
-                                            loading && { opacity: 0.6 },
-                                        ]}
-                                        onPress={() => handleFileUpload(doc.key as any)}
-                                        disabled={loading}
-                                        activeOpacity={0.7}
-                                    >
-                                        <View style={[kycStyles.docIconBox, { backgroundColor: isUploaded ? '#22C55E' : colors.primary + '20' }]}>
-                                            <Text style={{ fontSize: 20 }}>{isUploaded ? '✅' : doc.icon}</Text>
-                                        </View>
-                                        <View style={{ flex: 1 }}>
-                                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                                                <Text style={[kycStyles.docLabel, { color: colors.textColor }]}>{doc.label}</Text>
-                                                {doc.required && !isUploaded && (
-                                                    <View style={kycStyles.reqBadge}><Text style={{ color: '#EF4444', fontSize: 9, fontWeight: '700' }}>REQUIRED</Text></View>
-                                                )}
-                                            </View>
-                                            <Text style={[kycStyles.docSub, { color: isDark ? '#64748B' : '#94A3B8' }]}>
-                                                {isUploaded ? '✓ Uploaded successfully' : doc.sub}
-                                            </Text>
-                                        </View>
-                                        <View style={[kycStyles.uploadChip, {
-                                            backgroundColor: isUploaded ? '#22C55E' : colors.primary,
-                                        }]}>
-                                            <Text style={{ color: '#fff', fontSize: 11, fontWeight: '700' }}>
-                                                {isUploaded ? 'Change' : 'Upload'}
-                                            </Text>
-                                        </View>
-                                    </TouchableOpacity>
-                                );
-                            })}
-                        </View>
+                        <DriverKycDocsCard
+                            vehicleDocs={vehicleDocs}
+                            onUpload={handleFileUpload}
+                            loading={loading}
+                            isDark={isDark}
+                            primaryColor={colors.primary}
+                            textColor={colors.textColor}
+                        />
 
                         {/* Submit */}
                         {authError ? (
@@ -1074,6 +1087,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                                 return (
                                     <TextInput
                                         key={i}
+                                        testID={`otp-input-${i}`}
                                         ref={(ref) => { otpRefs.current[i] = ref; }}
                                         style={[
                                             styles.otpBox,
@@ -1279,9 +1293,11 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                             <Text style={styles.buttonText}>{t('login.continue')}</Text>
                         </TouchableOpacity>
 
-                        <TouchableOpacity onPress={() => handleBackStep('name')} style={styles.backButton}>
-                            <Text style={[styles.switchText, { color: colors.primary }]}>{t('common.back')}</Text>
-                        </TouchableOpacity>
+                        <BackButton
+                            variant="link"
+                            onPress={() => handleBackStep('name')}
+                            style={[styles.backButton, { alignSelf: 'center' }]}
+                        />
                     </View>
                 )}
 
@@ -1371,9 +1387,13 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                             <Text style={styles.buttonText}>Agree & Proceed to Vehicle KYC</Text>
                         </TouchableOpacity>
 
-                        <TouchableOpacity onPress={() => handleBackStep('role')} style={styles.backButton}>
-                            <Text style={[styles.switchText, { color: colors.primary }]}>← Back to Role Selection</Text>
-                        </TouchableOpacity>
+                        <BackButton
+                            variant="link"
+                            iconName="arrow-back"
+                            label="Back to Role Selection"
+                            onPress={() => handleBackStep('role')}
+                            style={[styles.backButton, { alignSelf: 'center' }]}
+                        />
                     </View>
                 )}
 
@@ -1385,6 +1405,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                         </View>
                         <View style={styles.spacer16} />
                         <TextInput
+                            testID="admin-phone-input"
                             style={[styles.input, { backgroundColor: colors.inputFillColor, color: colors.textColor, borderColor: authError ? '#EF4444' : '#1FAF63' }]}
                             placeholder="Admin phone number"
                             placeholderTextColor="rgba(31,175,99,0.4)"
@@ -1403,14 +1424,19 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                         ) : null}
                         <View style={styles.spacer24} />
                         <TouchableOpacity
+                            testID="admin-send-otp-btn"
                             style={[styles.button, { backgroundColor: '#1FAF63' }, loading && styles.buttonDisabled]}
                             onPress={() => handleSendOtp(true)}
                             disabled={loading}>
                             {loading ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Send OTP</Text>}
                         </TouchableOpacity>
-                        <TouchableOpacity style={{ marginTop: 16 }} onPress={() => handleBackStep('phone')}>
-                            <Text style={[styles.switchText, { color: colors.subtextColor }]}>← Back to regular login</Text>
-                        </TouchableOpacity>
+                        <BackButton
+                            variant="link"
+                            iconName="arrow-back"
+                            label="Back to regular login"
+                            onPress={() => handleBackStep('phone')}
+                            style={{ marginTop: 14, alignSelf: 'center' }}
+                        />
                     </>
                 )}
 
@@ -1432,6 +1458,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                                 return (
                                     <TextInput
                                         key={i}
+                                        testID={`admin-otp-input-${i}`}
                                         ref={(ref) => { otpRefs.current[i] = ref; }}
                                         style={[
                                             styles.otpBox,
@@ -1468,9 +1495,13 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                             </View>
                         ) : null}
                         <View style={styles.spacer16} />
-                        <TouchableOpacity onPress={() => handleBackStep('admin_phone')} style={{ alignItems: 'center' }}>
-                            <Text style={[styles.switchText, { color: colors.subtextColor }]}>← Change number</Text>
-                        </TouchableOpacity>
+                        <BackButton
+                            variant="link"
+                            iconName="arrow-back"
+                            label="Change number"
+                            onPress={() => handleBackStep('admin_phone')}
+                            style={{ alignSelf: 'center' }}
+                        />
                         <View style={styles.spacer12} />
                         <View style={{ alignItems: 'center' }}>
                             {resendTimer > 0 ? (
@@ -1490,6 +1521,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                         </View>
                         <View style={styles.spacer24} />
                         <TouchableOpacity
+                            testID="admin-verify-otp-btn"
                             style={[styles.button, { backgroundColor: '#1FAF63' }, loading && styles.buttonDisabled]}
                             onPress={handleAdminVerifyOtp}
                             disabled={loading}>
@@ -1506,11 +1538,14 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                         <View style={styles.spacer16} />
                         <Text style={{ color: colors.subtextColor, fontSize: 13, marginBottom: 10 }}>Enter the admin secret key provided by your system administrator.</Text>
                         <TextInput
+                            testID="admin-secret-input"
                             style={[styles.input, { backgroundColor: colors.inputFillColor, color: colors.textColor, borderColor: authError ? '#EF4444' : '#1FAF63' }]}
                             placeholder="Secret key"
                             placeholderTextColor="rgba(31,175,99,0.4)"
                             autoCapitalize="none"
                             secureTextEntry
+                            returnKeyType="done"
+                            onSubmitEditing={handleAdminPromote}
                             value={adminSecretKey}
                             onChangeText={(text) => {
                                 if (authError) setAuthError(null);
@@ -1524,6 +1559,7 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                         ) : null}
                         <View style={styles.spacer24} />
                         <TouchableOpacity
+                            testID="admin-promote-submit-btn"
                             style={[styles.button, { backgroundColor: '#1FAF63' }, loading && styles.buttonDisabled]}
                             onPress={handleAdminPromote}
                             disabled={loading}>
@@ -1782,27 +1818,9 @@ const styles = StyleSheet.create({
 
 const kycStyles = StyleSheet.create({
     pageHeader: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        paddingTop: Platform.OS === 'web' ? 20 : 52,
-        paddingBottom: 20,
+        paddingTop: Platform.OS === 'web' ? 18 : 50,
+        paddingBottom: 18,
         paddingHorizontal: 20,
-    },
-    backBtn: {
-        width: 40,
-        height: 40,
-        alignItems: 'center',
-        justifyContent: 'center',
-    },
-    pageHeaderTitle: {
-        color: '#FFFFFF',
-        fontSize: 18,
-        fontWeight: '700',
-    },
-    pageHeaderSub: {
-        color: 'rgba(255,255,255,0.75)',
-        fontSize: 12,
-        marginTop: 2,
     },
     progressRow: {
         flexDirection: 'row',

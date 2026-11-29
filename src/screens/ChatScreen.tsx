@@ -12,14 +12,33 @@ import {
     ActivityIndicator,
     Linking,
     BackHandler,
-    AppState,
 } from 'react-native';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { apiRequest } from '../utils/api';
+import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../utils/json';
 import { notify, confirmAction } from '../utils/notify';
+import { useVisibilityPolling } from '../utils/polling';
 import { useRoute, useNavigation } from '@react-navigation/native';
+import BackButton from '../components/BackButton';
+
+export const CHAT_POLL_ACTIVE_MS = 4000;
+export const CHAT_POLL_WARM_MS = 8000;
+export const CHAT_POLL_IDLE_MS = 15000;
+
+export function getNextChatPollIntervalMs(unchangedPolls: number): number {
+    if (unchangedPolls >= 3) return CHAT_POLL_IDLE_MS;
+    if (unchangedPolls >= 1) return CHAT_POLL_WARM_MS;
+    return CHAT_POLL_ACTIVE_MS;
+}
+
+export function getChatMessagesSignature(list: { id?: string; _id?: string; createdAt?: string; text?: string }[]): string {
+    if (!Array.isArray(list) || list.length === 0) return '0';
+    const last = list[list.length - 1];
+    const lastId = last?.id || last?._id || '';
+    return `${list.length}:${lastId}:${last?.createdAt || ''}:${last?.text || ''}`;
+}
 
 interface Message {
     id: string;
@@ -66,40 +85,37 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
     const [messages, setMessages] = useState<Message[]>([]);
     const [inputText, setInputText] = useState('');
     const [isLoading, setIsLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
     const [isSending, setIsSending] = useState(false);
     const flatListRef = useRef<FlatList>(null);
     const lastMarkedReadRef = useRef<string>('');
     const sendingRef = useRef(false);
     const fetchSeqRef = useRef(0);
     const abortRef = useRef<AbortController | null>(null);
-    const [isAppActive, setIsAppActive] = useState<boolean>(() => {
-        if (Platform.OS === 'web') {
-            return typeof document === 'undefined' || document.visibilityState === 'visible';
-        }
-        return AppState.currentState === 'active';
-    });
+    const isMountedRef = useRef(true);
+    const lastSignatureRef = useRef<string>('');
+    const unchangedPollsRef = useRef(0);
+    const pollIntervalRef = useRef<number>(CHAT_POLL_ACTIVE_MS);
+    const prevMessageCountRef = useRef(0);
 
     useEffect(() => {
-        if (Platform.OS === 'web') {
-            if (typeof document === 'undefined') return;
-            const handleVisibility = () => {
-                setIsAppActive(document.visibilityState === 'visible');
-            };
-            document.addEventListener('visibilitychange', handleVisibility);
-            return () => document.removeEventListener('visibilitychange', handleVisibility);
-        }
-        const sub = AppState.addEventListener('change', (nextState) => {
-            setIsAppActive(nextState === 'active');
-        });
-        return () => sub?.remove?.();
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            abortRef.current?.abort();
+        };
     }, []);
 
     useEffect(() => {
-        abortRef.current?.abort();
-        lastMarkedReadRef.current = '';
-        setMessages([]);
-        setIsLoading(true);
-    }, [bookingId]);
+        const prevCount = prevMessageCountRef.current;
+        prevMessageCountRef.current = messages.length;
+        if (messages.length > prevCount && messages.length > 0) {
+            const timer = setTimeout(() => {
+                flatListRef.current?.scrollToEnd({ animated: prevCount > 0 });
+            }, 50);
+            return () => clearTimeout(timer);
+        }
+    }, [messages.length]);
 
     const myUserId = user?.id || (user as any)?._id;
 
@@ -110,22 +126,33 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
             return;
         }
         abortRef.current?.abort();
-        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        abortRef.current = controller;
+        const abort = createRequestAbort(10000);
+        abortRef.current = abort.controller;
         const seq = ++fetchSeqRef.current;
 
         try {
             const response = await apiRequest(
                 `/api/chat/${targetBookingId}`,
-                controller ? { method: 'GET', signal: controller.signal } : { method: 'GET' },
+                { method: 'GET', signal: abort.signal },
                 logout
             );
-            if (seq !== fetchSeqRef.current || controller?.signal.aborted) return;
+            if (!isMountedRef.current || seq !== fetchSeqRef.current || abort.signal.aborted) return;
             if (response.ok) {
-                const data = await response.json();
-                if (seq !== fetchSeqRef.current || controller?.signal.aborted) return;
+                const data = await parseJsonSafe(response);
+                if (!isMountedRef.current || seq !== fetchSeqRef.current || abort.signal.aborted) return;
                 const safeMessages: Message[] = Array.isArray(data) ? data : [];
-                setMessages(safeMessages);
+                const nextSignature = getChatMessagesSignature(safeMessages);
+
+                if (nextSignature !== lastSignatureRef.current) {
+                    lastSignatureRef.current = nextSignature;
+                    unchangedPollsRef.current = 0;
+                    pollIntervalRef.current = CHAT_POLL_ACTIVE_MS;
+                    setMessages(safeMessages);
+                } else {
+                    unchangedPollsRef.current += 1;
+                    pollIntervalRef.current = getNextChatPollIntervalMs(unchangedPollsRef.current);
+                }
+                setError(null);
                 // Mark as read only when new incoming messages arrive
                 const incoming = safeMessages.filter(m => !myUserId || m.senderId !== myUserId);
                 const latestIncoming = incoming[incoming.length - 1];
@@ -147,12 +174,26 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
                             }
                         });
                 }
+            } else {
+                const errData = await parseJsonSafe(response);
+                if (isMountedRef.current && seq === fetchSeqRef.current) {
+                    setError(getApiErrorMessage(errData, 'Failed to load messages.', response));
+                }
             }
         } catch (err: any) {
-            if (err?.name === 'AbortError' || controller?.signal.aborted) return;
+            if (err?.name === 'AbortError' || abort.signal.aborted) {
+                if (abort.didTimeout() && isMountedRef.current && seq === fetchSeqRef.current) {
+                    setError('Connection timed out while loading messages.');
+                }
+                return;
+            }
             console.error('Fetch messages error:', err);
+            if (isMountedRef.current && seq === fetchSeqRef.current) {
+                setError('Could not load messages. Please check your connection.');
+            }
         } finally {
-            if (seq === fetchSeqRef.current && !controller?.signal.aborted) {
+            abort.cleanup();
+            if (isMountedRef.current && seq === fetchSeqRef.current && (!abort.signal.aborted || abort.didTimeout())) {
                 setIsLoading(false);
             }
         }
@@ -161,22 +202,32 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
     const fetchMessagesRef = useRef(fetchMessages);
     fetchMessagesRef.current = fetchMessages;
 
+    const { triggerSync } = useVisibilityPolling({
+        enabled: Boolean(bookingId),
+        intervalMs: () => pollIntervalRef.current,
+        onPoll: () => fetchMessagesRef.current(),
+        onPause: () => abortRef.current?.abort(),
+    });
+
+    const prevChatKeyRef = useRef(`${bookingId}:${myUserId || ''}`);
     useEffect(() => {
-        if (!isAppActive) {
+        const nextKey = `${bookingId}:${myUserId || ''}`;
+        if (prevChatKeyRef.current !== nextKey) {
+            prevChatKeyRef.current = nextKey;
             abortRef.current?.abort();
-            return;
+            lastMarkedReadRef.current = '';
+            lastSignatureRef.current = '';
+            unchangedPollsRef.current = 0;
+            pollIntervalRef.current = CHAT_POLL_ACTIVE_MS;
+            prevMessageCountRef.current = 0;
+            setMessages([]);
+            setError(null);
+            setIsLoading(true);
+            if (bookingId) {
+                void triggerSync();
+            }
         }
-        fetchMessagesRef.current();
-        const interval = setInterval(() => {
-            if (Platform.OS === 'web' && typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-            if (Platform.OS !== 'web' && AppState.currentState !== 'active') return;
-            fetchMessagesRef.current();
-        }, 3000); // Poll every 3s while active
-        return () => {
-            clearInterval(interval);
-            abortRef.current?.abort();
-        };
-    }, [bookingId, isAppActive, myUserId]);
+    }, [bookingId, myUserId, triggerSync]);
 
     useEffect(() => {
         const handleHardwareBack = () => {
@@ -201,22 +252,24 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
             }, logout);
 
             if (response.ok) {
-                if (!customText) {
+                if (isMountedRef.current && !customText) {
                     setInputText('');
                 }
-                fetchMessagesRef.current();
-                // Wait a bit then scroll to bottom
-                setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
+                unchangedPollsRef.current = 0;
+                pollIntervalRef.current = CHAT_POLL_ACTIVE_MS;
+                void triggerSync();
             } else {
-                const errData = await response.json().catch(() => ({}));
-                notify('Error', errData.error || 'Failed to send message');
+                const errData = await parseJsonSafe(response);
+                notify('Error', getApiErrorMessage(errData, 'Failed to send message', response));
             }
         } catch (err) {
             console.error('Send message error:', err);
             notify('Error', 'Failed to send message');
         } finally {
             sendingRef.current = false;
-            setIsSending(false);
+            if (isMountedRef.current) {
+                setIsSending(false);
+            }
         }
     };
 
@@ -260,16 +313,12 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
         <View style={[styles.container, { backgroundColor: colors.background }]}>
             {/* Header */}
             <View style={[styles.header, { backgroundColor: colors.primary }]}>
-                <TouchableOpacity
+                <BackButton
                     onPress={onBack}
+                    variant="icon"
+                    tone="inverted"
                     style={styles.backButton}
-                    hitSlop={{ top: 20, bottom: 20, left: 20, right: 20 }}
-                    activeOpacity={0.7}
-                >
-                    <View style={styles.backIconWrap}>
-                        <Text style={styles.headerIcon}>‹</Text>
-                    </View>
-                </TouchableOpacity>
+                />
 
                 <View style={styles.headerInfo}>
                     <View style={styles.headerTitleRow}>
@@ -320,15 +369,41 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
 
             {isLoading ? (
                 <ActivityIndicator size="large" color={colors.primary} style={{ flex: 1 }} />
+            ) : error && messages.length === 0 ? (
+                <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 }}>
+                    <Text style={{ color: '#F44336', fontSize: 15, textAlign: 'center', marginBottom: 12 }}>
+                        {error}
+                    </Text>
+                    <TouchableOpacity
+                        onPress={() => {
+                            setIsLoading(true);
+                            fetchMessagesRef.current();
+                        }}
+                        style={{ backgroundColor: colors.primary, paddingHorizontal: 18, paddingVertical: 10, borderRadius: 8 }}
+                    >
+                        <Text style={{ color: '#FFF', fontWeight: 'bold' }}>Retry</Text>
+                    </TouchableOpacity>
+                </View>
             ) : (
-                <FlatList
-                    ref={flatListRef}
-                    data={messages}
-                    renderItem={renderMessage}
-                    keyExtractor={(item) => item.id}
-                    contentContainerStyle={styles.listContent}
-                    onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })}
-                />
+                <View style={{ flex: 1 }}>
+                    {error ? (
+                        <TouchableOpacity
+                            onPress={() => fetchMessagesRef.current()}
+                            style={{ backgroundColor: 'rgba(244, 67, 54, 0.12)', paddingHorizontal: 14, paddingVertical: 8 }}
+                        >
+                            <Text style={{ color: '#F44336', fontSize: 12, fontWeight: '600', textAlign: 'center' }}>
+                                ⚠️ {error} Tap to retry.
+                            </Text>
+                        </TouchableOpacity>
+                    ) : null}
+                    <FlatList
+                        ref={flatListRef}
+                        data={messages}
+                        renderItem={renderMessage}
+                        keyExtractor={(item) => item.id}
+                        contentContainerStyle={styles.listContent}
+                    />
+                </View>
             )}
 
             <KeyboardAvoidingView
@@ -392,26 +467,8 @@ const styles = StyleSheet.create({
         paddingBottom: 15,
     },
     backButton: {
-        padding: 6,
-        marginRight: 8,
-        justifyContent: 'center',
-        alignItems: 'center',
+        marginRight: 10,
         zIndex: 50,
-    },
-    backIconWrap: {
-        width: 36,
-        height: 36,
-        borderRadius: 18,
-        backgroundColor: 'rgba(255,255,255,0.18)',
-        justifyContent: 'center',
-        alignItems: 'center',
-    },
-    headerIcon: {
-        color: '#FFF',
-        fontSize: 28,
-        fontWeight: '300',
-        lineHeight: 32,
-        includeFontPadding: false,
     },
     headerInfo: {
         flex: 1,

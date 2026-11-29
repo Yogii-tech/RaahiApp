@@ -14,7 +14,8 @@ import { useAuth } from '../context/AuthContext';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { API_BASE } from '../apiConfig';
 import { useLanguage } from '../context/LanguageContext';
-import { apiRequest } from '../utils/api';
+import { apiRequest, getAuthSessionGeneration } from '../utils/api';
+import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../utils/json';
 import { notify } from '../utils/notify';
 import Icon from 'react-native-vector-icons/Ionicons';
 import { useIsFocused } from '@react-navigation/native';
@@ -23,13 +24,29 @@ import AvailableRidesScreen from './AvailableRidesScreen';
 import BookRideScreen from './BookRideScreen';
 import ParcelBookingView from './ParcelBookingView';
 import LocationInput from '../components/LocationInput';
-import { saveFormDraft, loadFormDraft, clearFormDraft } from '../utils/formDraftStorage';
+import { getPrimaryLocationName, parseValidCoordinates } from '../utils/fuzzyLocation';
+import { seedRecentLocationsFromRides } from '../utils/recentLocations';
+import {
+    saveFormDraft,
+    loadFormDraft,
+    clearFormDraft,
+    getTodayDisplayDate,
+    isTodayOrFutureDisplayDate,
+    resolveDraftDate,
+} from '../utils/formDraftStorage';
 import { pushSubViewHistory, popSubViewHistory, useBrowserBack } from '../utils/browserHistory';
 import ResubmitDocsView from './ResubmitDocsView';
+import {
+    FORM_LABEL_TYPOGRAPHY,
+    FORM_INPUT_TEXT_TYPOGRAPHY,
+    FORM_INPUT_BOX_METRICS,
+} from '../styles/formTypography';
 
 interface HomeScreenProps {
     onSosPressed?: () => void;
     setParcelMode?: (mode: boolean) => void;
+    onBookRideActiveChange?: (active: boolean) => void;
+    onRideActivity?: () => void;
 }
 
 interface Ride {
@@ -49,7 +66,12 @@ interface Ride {
 
 type HomeView = 'home' | 'available' | 'book' | 'parcel' | 'resubmit_kyc';
 
-const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) => {
+const HomeScreen: React.FC<HomeScreenProps> = ({
+    onSosPressed,
+    setParcelMode,
+    onBookRideActiveChange,
+    onRideActivity,
+}) => {
     const { isDark, colors } = useTheme();
     const { token, refreshToken, user, logout, setAuth } = useAuth();
     const { t } = useLanguage();
@@ -58,21 +80,18 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
 
     const isDriver = user?.role === 'driver';
     const isParceller = user?.role === 'parceller';
+    const draftScope = user?.id || null;
+    const prevDraftScopeRef = useRef(draftScope);
+    const isMountedRef = useRef(true);
 
     const [view, setView] = useState<HomeView>('home');
     const [selectedRide, setSelectedRide] = useState<Ride | null>(null);
-    const [pickup, setPickup] = useState(() => loadFormDraft('home_pickup', ''));
-    const [dropoff, setDropoff] = useState(() => loadFormDraft('home_dropoff', ''));
-    const [date, setDate] = useState(() => {
-        const defaultDate = (() => {
-            const today = new Date();
-            const dd = String(today.getDate()).padStart(2, '0');
-            const mm = String(today.getMonth() + 1).padStart(2, '0');
-            const yyyy = today.getFullYear();
-            return `${dd}/${mm}/${yyyy}`;
-        })();
-        return loadFormDraft('home_date', defaultDate);
-    });
+    const [pickup, setPickup] = useState(() => loadFormDraft('home_pickup', '', draftScope));
+    const [dropoff, setDropoff] = useState(() => loadFormDraft('home_dropoff', '', draftScope));
+    const [pickupCoords, setPickupCoords] = useState<{ lat: number; lng: number } | null>(null);
+    const [date, setDate] = useState(() =>
+        resolveDraftDate(loadFormDraft('home_date', getTodayDisplayDate(), draftScope))
+    );
 
     // Convert display date DD/MM/YYYY → API format YYYY-MM-DD
     const toApiDate = (displayDate: string): string => {
@@ -83,8 +102,8 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
         }
         return displayDate; // fallback: return as-is
     };
-    const [departureTime, setDepartureTime] = useState(() => loadFormDraft('home_departureTime', ''));
-    const [timePeriod, setTimePeriod] = useState<'AM' | 'PM'>(() => loadFormDraft('home_timePeriod', 'AM'));
+    const [departureTime, setDepartureTime] = useState(() => loadFormDraft('home_departureTime', '', draftScope));
+    const [timePeriod, setTimePeriod] = useState<'AM' | 'PM'>(() => loadFormDraft('home_timePeriod', 'AM', draftScope));
     const [showCalendar, setShowCalendar] = useState(false);
     const [showTimePeriodDropdown, setShowTimePeriodDropdown] = useState(false);
     const [calendarMonth, setCalendarMonth] = useState(new Date().getMonth());
@@ -100,23 +119,48 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
     const [totalDistanceKm, setTotalDistanceKm] = useState<number | null>(null);
     const [postingRide, setPostingRide] = useState(false);
     const [findingRides, setFindingRides] = useState(false);
-    const [pricePerSeat, setPricePerSeat] = useState(() => loadFormDraft('home_pricePerSeat', ''));
+    const [pricePerSeat, setPricePerSeat] = useState(() => loadFormDraft('home_pricePerSeat', '', draftScope));
     const [hideVerificationBanner, setHideVerificationBanner] = useState(false);
 
     const findingRidesRef = useRef(false);
     const postingRideRef = useRef(false);
     const routePreviewAbortRef = useRef<AbortController | null>(null);
     const landmarksAbortRef = useRef<AbortController | null>(null);
+    const recentRidesAbortRef = useRef<AbortController | null>(null);
     const authStateRef = useRef({ token, refreshToken, user, logout, setAuth });
     authStateRef.current = { token, refreshToken, user, logout, setAuth };
 
-    // Save draft state to sessionStorage
-    useEffect(() => { saveFormDraft('home_pickup', pickup); }, [pickup]);
-    useEffect(() => { saveFormDraft('home_dropoff', dropoff); }, [dropoff]);
-    useEffect(() => { saveFormDraft('home_date', date); }, [date]);
-    useEffect(() => { saveFormDraft('home_departureTime', departureTime); }, [departureTime]);
-    useEffect(() => { saveFormDraft('home_timePeriod', timePeriod); }, [timePeriod]);
-    useEffect(() => { saveFormDraft('home_pricePerSeat', pricePerSeat); }, [pricePerSeat]);
+    useEffect(() => {
+        if (prevDraftScopeRef.current !== draftScope) {
+            prevDraftScopeRef.current = draftScope;
+            setPickup(loadFormDraft('home_pickup', '', draftScope));
+            setDropoff(loadFormDraft('home_dropoff', '', draftScope));
+            setPickupCoords(null);
+            setDate(resolveDraftDate(loadFormDraft('home_date', getTodayDisplayDate(), draftScope)));
+            setDepartureTime(loadFormDraft('home_departureTime', '', draftScope));
+            setTimePeriod(loadFormDraft('home_timePeriod', 'AM', draftScope));
+            setPricePerSeat(loadFormDraft('home_pricePerSeat', '', draftScope));
+        }
+    }, [draftScope]);
+
+    // Save draft state to sessionStorage (scoped by user ID)
+    useEffect(() => { saveFormDraft('home_pickup', pickup, draftScope); }, [pickup, draftScope]);
+    useEffect(() => { saveFormDraft('home_dropoff', dropoff, draftScope); }, [dropoff, draftScope]);
+    useEffect(() => { saveFormDraft('home_date', date, draftScope); }, [date, draftScope]);
+    useEffect(() => { saveFormDraft('home_departureTime', departureTime, draftScope); }, [departureTime, draftScope]);
+    useEffect(() => { saveFormDraft('home_timePeriod', timePeriod, draftScope); }, [timePeriod, draftScope]);
+    useEffect(() => { saveFormDraft('home_pricePerSeat', pricePerSeat, draftScope); }, [pricePerSeat, draftScope]);
+
+    useEffect(() => {
+        const isBookingActive = view === 'book' && Boolean(selectedRide);
+        onBookRideActiveChange?.(isBookingActive);
+    }, [view, selectedRide, onBookRideActiveChange]);
+
+    useEffect(() => {
+        return () => {
+            onBookRideActiveChange?.(false);
+        };
+    }, [onBookRideActiveChange]);
 
     const navigateToView = (newView: HomeView) => {
         if (newView === 'book' && !selectedRide) return;
@@ -137,11 +181,14 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
 
 
     useEffect(() => {
+        isMountedRef.current = true;
         fetchRecentRides();
         if (isDriver) refreshDriverProfile();
         return () => {
+            isMountedRef.current = false;
             routePreviewAbortRef.current?.abort();
             landmarksAbortRef.current?.abort();
+            recentRidesAbortRef.current?.abort();
         };
     }, []);
 
@@ -151,43 +198,62 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
     }, [isFocused, isDriver]);
 
     const refreshDriverProfile = async () => {
+        const startGeneration = getAuthSessionGeneration();
         try {
-            const { token: curToken, refreshToken: curRefresh, user: curUser, logout: curLogout, setAuth: curSetAuth } = authStateRef.current;
+            const { refreshToken: curRefresh, logout: curLogout, setAuth: curSetAuth } = authStateRef.current;
             const response = await apiRequest('/api/user/profile', {}, curLogout);
-            if (response.ok) {
-                const fresh = await response.json();
-                if (fresh.verification_status !== curUser?.verification_status ||
-                    fresh.rejection_reason !== curUser?.rejection_reason) {
-                    const latestToken = (await AsyncStorage.getItem('auth_token').catch(() => null)) || curToken;
-                    const latestRefresh = (await AsyncStorage.getItem('auth_refresh_token').catch(() => null)) || curRefresh;
-                    await curSetAuth(latestToken, latestRefresh, {
-                        ...curUser,
-                        verification_status: fresh.verification_status,
-                        rejection_reason: fresh.rejection_reason,
-                    } as any);
-                }
+            if (!isMountedRef.current || getAuthSessionGeneration() !== startGeneration || !response.ok) return;
+            const fresh = await parseJsonSafe(response);
+            if (!fresh || !isMountedRef.current || getAuthSessionGeneration() !== startGeneration) return;
+            const latestUser = authStateRef.current.user;
+            if (!latestUser) return;
+            if (fresh.verification_status !== latestUser.verification_status ||
+                fresh.rejection_reason !== latestUser.rejection_reason) {
+                const latestToken = await AsyncStorage.getItem('auth_token').catch(() => null);
+                if (!latestToken || !isMountedRef.current || getAuthSessionGeneration() !== startGeneration) return;
+                const latestRefresh = (await AsyncStorage.getItem('auth_refresh_token').catch(() => null)) ?? curRefresh;
+                await curSetAuth(latestToken, latestRefresh, {
+                    ...latestUser,
+                    verification_status: fresh.verification_status,
+                    rejection_reason: fresh.rejection_reason,
+                } as any);
             }
         } catch (_) { /* silent — not critical */ }
     };
 
     const fetchRecentRides = async () => {
+        recentRidesAbortRef.current?.abort();
+        const abort = createRequestAbort(10000);
+        recentRidesAbortRef.current = abort.controller;
+        const startGeneration = getAuthSessionGeneration();
         try {
             setLoading(true);
             setError(false);
             const role = isDriver ? 'driver' : 'passenger';
-            const response = await apiRequest(`/api/rides/recent?role=${role}`, {}, logout);
+            const response = await apiRequest(`/api/rides/recent?role=${role}`, { signal: abort.signal }, logout);
+            if (!isMountedRef.current || abort.signal.aborted || getAuthSessionGeneration() !== startGeneration) return;
             if (response.ok) {
-                const data = await response.json();
-                setRecentRides(Array.isArray(data) ? data : []);
+                const data = await parseJsonSafe(response);
+                if (isMountedRef.current && !abort.signal.aborted) {
+                    const ridesList = Array.isArray(data) ? data : [];
+                    setRecentRides(ridesList);
+                    seedRecentLocationsFromRides(ridesList, user?.id).catch(() => {});
+                }
             } else {
-                setRecentRides([]);
+                if (isMountedRef.current) {
+                    setError(true);
+                }
+            }
+        } catch (err: any) {
+            if (err?.name === 'AbortError' || (abort.signal.aborted && !abort.didTimeout())) return;
+            if (isMountedRef.current) {
                 setError(true);
             }
-        } catch {
-            setRecentRides([]);
-            setError(true);
         } finally {
-            setLoading(false);
+            abort.cleanup();
+            if (isMountedRef.current && (!abort.signal.aborted || abort.didTimeout())) {
+                setLoading(false);
+            }
         }
     };
 
@@ -207,10 +273,10 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
             );
             if (controller?.signal.aborted) return;
             if (response.ok) {
-                const data = await response.json();
+                const data = await parseJsonSafe(response);
                 if (controller?.signal.aborted) return;
-                setDiscoveredStops(data.stops || []);
-                setTotalDistanceKm(data.totalDistanceKm || null);
+                setDiscoveredStops(data?.stops || []);
+                setTotalDistanceKm(data?.totalDistanceKm || null);
             } else {
                 setDiscoveredStops([]);
                 setTotalDistanceKm(null);
@@ -223,7 +289,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
             setTotalDistanceKm(null);
             setPreviewAttempted(true);
         } finally {
-            if (!controller?.signal.aborted) {
+            if (!controller?.signal.aborted && isMountedRef.current) {
                 setPreviewLoading(false);
             }
         }
@@ -299,34 +365,29 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
     const handleFindRides = async () => {
         if (findingRidesRef.current) return;
         if (!pickup.trim() || !dropoff.trim()) {
+            notify(t('common.error'), 'Please enter pickup and dropoff locations.');
+            return;
+        }
+        if (!isTodayOrFutureDisplayDate(date)) {
+            notify(t('common.error'), 'Please select today or a future travel date.');
             return;
         }
 
         findingRidesRef.current = true;
         setFindingRides(true);
-        try {
-            const response = await apiRequest('/api/rides/recent', {
-                method: 'POST',
-                body: JSON.stringify({
-                    pickup: pickup.trim(),
-                    dropoff: dropoff.trim(),
-                    rideType: view === 'parcel' ? 'parcel' : 'seat',
-                }),
-            }, logout);
+        // Save recent-search telemetry best-effort so telemetry/network failure never blocks searching
+        apiRequest('/api/rides/recent', {
+            method: 'POST',
+            body: JSON.stringify({
+                pickup: pickup.trim(),
+                dropoff: dropoff.trim(),
+                rideType: view === 'parcel' ? 'parcel' : 'seat',
+            }),
+        }, logout).catch(() => {});
 
-            if (response.ok) {
-                navigateToView('available');
-            } else {
-                const data = await response.json().catch(() => ({}));
-                notify(t('common.error'), data.error || 'Failed to search rides.');
-            }
-        } catch (err) {
-            console.error('Failed to save recent ride:', err);
-            notify(t('common.error'), t('login.connectionError'));
-        } finally {
-            findingRidesRef.current = false;
-            setFindingRides(false);
-        }
+        navigateToView('available');
+        findingRidesRef.current = false;
+        setFindingRides(false);
     };
 
 
@@ -350,6 +411,10 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
         }
 
         if (!pickup.trim() || !dropoff.trim()) return;
+        if (!isTodayOrFutureDisplayDate(date)) {
+            notify(t('common.error'), 'Cannot post a ride for a past date.');
+            return;
+        }
         if (!departureTime.trim()) {
             notify(t('common.error'), 'Please enter a departure time.');
             return;
@@ -422,24 +487,23 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
             if (response.ok) {
                 setPickup('');
                 setDropoff('');
+                setPickupCoords(null);
                 setPricePerSeat('');
-                clearFormDraft('home_pickup');
-                clearFormDraft('home_dropoff');
-                clearFormDraft('home_departureTime');
-                clearFormDraft('home_pricePerSeat');
-                const today = new Date();
-                const dd = String(today.getDate()).padStart(2, '0');
-                const mm = String(today.getMonth() + 1).padStart(2, '0');
-                const yyyy = today.getFullYear();
-                setDate(`${dd}/${mm}/${yyyy}`);
+                clearFormDraft('home_pickup', draftScope);
+                clearFormDraft('home_dropoff', draftScope);
+                clearFormDraft('home_departureTime', draftScope);
+                clearFormDraft('home_pricePerSeat', draftScope);
+                clearFormDraft('home_date', draftScope);
+                setDate(getTodayDisplayDate());
                 setDepartureTime('');
                 setShowPostSuccess(true);
                 fetchRecentRides(); // Refresh recent list
+                onRideActivity?.();
             } else {
-                const data = await response.json();
+                const data = await parseJsonSafe(response);
                 notify(
                     response.status === 429 ? 'Please Wait' : t('common.error'),
-                    data.error || 'Failed to post ride'
+                    getApiErrorMessage(data, 'Failed to post ride', response)
                 );
             }
         } catch (err) {
@@ -447,7 +511,9 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
             notify(t('common.error'), t('login.connectionError'));
         } finally {
             postingRideRef.current = false;
-            setPostingRide(false);
+            if (isMountedRef.current) {
+                setPostingRide(false);
+            }
         }
     };
 
@@ -459,7 +525,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
     }
 
     if (isParceller || view === 'parcel') {
-        return <ParcelBookingView onBack={() => {
+        return <ParcelBookingView onBack={isParceller ? undefined : () => {
             setView('home');
             if (setParcelMode) setParcelMode(false);
             popSubViewHistory();
@@ -496,12 +562,15 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
                     popSubViewHistory();
                 }}
                 onBookingComplete={() => {
-                    clearFormDraft('home_pickup');
-                    clearFormDraft('home_dropoff');
-                    clearFormDraft('home_departureTime');
+                    clearFormDraft('home_pickup', draftScope);
+                    clearFormDraft('home_dropoff', draftScope);
+                    clearFormDraft('home_departureTime', draftScope);
+                    clearFormDraft('home_date', draftScope);
+                    setPickupCoords(null);
                     setSelectedRide(null);
                     setView('home');
                     popSubViewHistory();
+                    onRideActivity?.();
                 }}
             />
         );
@@ -595,24 +664,28 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
                     value={pickup}
                     onChangeText={(text) => {
                         setPickup(text);
+                        setPickupCoords(null);
                         setPickupLandmarks([]);
                         landmarksAbortRef.current?.abort();
                     }}
                     onSelect={async (res) => {
-                        setPickup(res.display_name.split(',')[0].trim());
-                        // Fetch the 3km local landmarks using our new Overpass API!
-                        if (!isDriver && res.lat && res.lon) {
+                        setPickup(getPrimaryLocationName(res));
+                        const coords = res.type !== 'custom' ? parseValidCoordinates(res.lat, res.lon) : null;
+                        setPickupCoords(coords ? { lat: coords.lat, lng: coords.lng } : null);
+
+                        // Fetch the 3km local landmarks using our Overpass API!
+                        if (!isDriver && coords) {
                             landmarksAbortRef.current?.abort();
                             const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
                             landmarksAbortRef.current = controller;
                             try {
                                 const response = await apiRequest(
-                                    `/api/location/landmarks?lat=${res.lat}&lon=${res.lon}`,
+                                    `/api/location/landmarks?lat=${coords.lat}&lon=${coords.lng}`,
                                     controller ? { signal: controller.signal } : {},
                                     logout
                                 );
                                 if (!controller?.signal.aborted && response.ok) {
-                                    const data = await response.json();
+                                    const data = await parseJsonSafe(response);
                                     if (!controller?.signal.aborted) {
                                         setPickupLandmarks(Array.isArray(data) ? data : []);
                                     }
@@ -624,6 +697,9 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
                     }}
                     labelColor={pickupLabelColor}
                     containerZIndex={3000}
+                    field="pickup"
+                    role={isDriver ? 'driver' : 'passenger'}
+                    userId={user?.id}
                 />
 
                 {!isDriver && pickupLandmarks.length > 0 && (
@@ -663,9 +739,13 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
                     label={t('home.dropoffLabel')}
                     value={dropoff}
                     onChangeText={setDropoff}
-                    onSelect={(res) => setDropoff(res.display_name.split(',')[0].trim())}
+                    onSelect={(res) => setDropoff(getPrimaryLocationName(res))}
                     labelColor={dropoffLabelColor}
                     containerZIndex={2000}
+                    field="dropoff"
+                    role={isDriver ? 'driver' : 'passenger'}
+                    userId={user?.id}
+                    biasCoords={pickupCoords}
                 />
 
                 {isDriver && (
@@ -674,7 +754,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
                         <Text style={[styles.fieldLabel, { color: colors.primary }]}>
                             {t('home.pricePerSeat').toUpperCase()}
                         </Text>
-                        <View style={styles.spacer6} />
+                        <View style={styles.spacer8} />
                         <TextInput
                             style={[
                                 styles.textInput,
@@ -699,7 +779,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
                         <Text style={[styles.fieldLabel, { color: colors.primary }]}>
                             {t('home.rideDate').toUpperCase()}
                         </Text>
-                        <View style={styles.spacer6} />
+                        <View style={styles.spacer8} />
                         <TouchableOpacity
                             onPress={() => {
                                 const parts = date.trim().split('/');
@@ -729,15 +809,15 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
                                 <Text style={[styles.fieldLabel, { color: colors.primary }]}>
                                     {t('home.departureTime').toUpperCase()}
                                 </Text>
-                                <View style={styles.spacer6} />
+                                <View style={styles.spacer8} />
                                 <View style={{
                                     flexDirection: 'row',
                                     alignItems: 'center',
-                                    borderRadius: 12,
-                                    borderWidth: 1,
+                                    borderRadius: FORM_INPUT_BOX_METRICS.borderRadius,
+                                    borderWidth: FORM_INPUT_BOX_METRICS.borderWidth,
                                     borderColor: departureTime ? colors.primary : colors.inputBorderColor,
                                     backgroundColor: colors.inputFillColor,
-                                    height: 50,
+                                    height: FORM_INPUT_BOX_METRICS.height,
                                     width: '100%',
                                     zIndex: 100,
                                     overflow: 'visible',
@@ -747,8 +827,8 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
                                             style={{
                                                 width: '100%',
                                                 height: '100%',
-                                                paddingHorizontal: 12,
-                                                fontSize: 15,
+                                                paddingHorizontal: FORM_INPUT_BOX_METRICS.paddingHorizontal,
+                                                fontSize: FORM_INPUT_TEXT_TYPOGRAPHY.fontSize,
                                                 color: colors.textColor,
                                                 backgroundColor: 'transparent',
                                                 borderWidth: 0,
@@ -862,8 +942,20 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
                 <View style={styles.recentRow}>
                     {(recentRides || []).slice(0, 2).map((ride, index) => (
 
-                        <View
+                        <TouchableOpacity
                             key={index}
+                            testID={`recent-route-card-${index}`}
+                            activeOpacity={0.8}
+                            onPress={() => {
+                                const nextPickup = typeof ride.pickup === 'string' ? ride.pickup.split(',')[0].trim() : '';
+                                const nextDropoff = typeof ride.dropoff === 'string' ? ride.dropoff.split(',')[0].trim() : '';
+                                if (nextPickup) setPickup(nextPickup);
+                                if (nextDropoff) setDropoff(nextDropoff);
+                                setPickupLandmarks([]);
+                                landmarksAbortRef.current?.abort();
+                                const coords = parseValidCoordinates(ride.pickupLat, ride.pickupLng ?? ride.pickupLon);
+                                setPickupCoords(coords ? { lat: coords.lat, lng: coords.lng } : null);
+                            }}
                             style={[
                                 styles.recentCard,
                                 {
@@ -912,7 +1004,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ onSosPressed, setParcelMode }) 
                                     </Text>
                                 </View>
                             )}
-                        </View>
+                        </TouchableOpacity>
                     ))}
                 </View>
             )}
@@ -1138,16 +1230,11 @@ const styles = StyleSheet.create({
         fontSize: 16,
     },
     fieldLabel: {
-        fontWeight: 'bold',
-        fontSize: 13,
-        letterSpacing: 1,
+        ...FORM_LABEL_TYPOGRAPHY,
     },
     textInput: {
-        paddingVertical: 14,
-        paddingHorizontal: 14,
-        borderRadius: 12,
-        borderWidth: 1,
-        fontSize: 15,
+        ...FORM_INPUT_BOX_METRICS,
+        ...FORM_INPUT_TEXT_TYPOGRAPHY,
     },
     findButton: {
         paddingVertical: 16,
@@ -1223,7 +1310,7 @@ const styles = StyleSheet.create({
         borderWidth: 1,
     },
     datePickerText: {
-        fontSize: 15,
+        ...FORM_INPUT_TEXT_TYPOGRAPHY,
         flex: 1,
     },
     whyRow: {

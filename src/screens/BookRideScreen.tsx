@@ -7,8 +7,6 @@ import {
     Switch,
     ScrollView,
     Modal,
-    AppState,
-    Platform,
 } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import { useTheme } from '../context/ThemeContext';
@@ -17,7 +15,11 @@ import { API_BASE } from '../apiConfig';
 import JeepLayout from '../components/JeepLayout';
 import { useLanguage } from '../context/LanguageContext';
 import { apiRequest } from '../utils/api';
+import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../utils/json';
 import { notify } from '../utils/notify';
+import { useVisibilityPolling } from '../utils/polling';
+import { useBrowserBack } from '../utils/browserHistory';
+import ScreenHeader from '../components/ScreenHeader';
 
 interface BookRideScreenProps {
     ride: {
@@ -58,29 +60,22 @@ const BookRideScreen: React.FC<BookRideScreenProps> = ({ ride: initialRide, sear
     const [showSuccessModal, setShowSuccessModal] = useState(false);
     const [bookingId, setBookingId] = useState('');
     const submittingRef = useRef(false);
+    const isMountedRef = useRef(true);
     const pollAbortRef = useRef<AbortController | null>(null);
-    const [isAppActive, setIsAppActive] = useState<boolean>(() => {
-        if (Platform.OS === 'web') {
-            return typeof document === 'undefined' || document.visibilityState === 'visible';
-        }
-        return AppState.currentState === 'active';
-    });
 
     useEffect(() => {
-        if (Platform.OS === 'web') {
-            if (typeof document === 'undefined') return;
-            const handleVisibility = () => {
-                setIsAppActive(document.visibilityState === 'visible');
-            };
-            document.addEventListener('visibilitychange', handleVisibility);
-            return () => document.removeEventListener('visibilitychange', handleVisibility);
-        }
-        const sub = AppState.addEventListener('change', (nextState) => {
-            setIsAppActive(nextState === 'active');
-        });
-        return () => sub?.remove?.();
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
     }, []);
 
+    const dismissSuccessModal = () => {
+        setShowSuccessModal(false);
+        onBookingComplete();
+    };
+
+    useBrowserBack(showSuccessModal, dismissSuccessModal, isFocused);
     const isPartialMatch = Boolean(ride.isPartialMatch ?? initialRide.isPartialMatch);
     const matchType = ride.matchType || initialRide.matchType;
     const effectivePickup =
@@ -105,8 +100,8 @@ const BookRideScreen: React.FC<BookRideScreenProps> = ({ ride: initialRide, sear
 
     const fetchRideDetails = async () => {
         pollAbortRef.current?.abort();
-        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        pollAbortRef.current = controller;
+        const abort = createRequestAbort(10000);
+        pollAbortRef.current = abort.controller;
 
         try {
             const rideId = initialRide.id || (initialRide as any)._id;
@@ -118,11 +113,11 @@ const BookRideScreen: React.FC<BookRideScreenProps> = ({ ride: initialRide, sear
                 url += `?${queryParams.join('&')}`;
             }
 
-            const response = await apiRequest(url, controller ? { signal: controller.signal } : {}, logout);
-            if (controller?.signal.aborted) return;
+            const response = await apiRequest(url, { signal: abort.signal }, logout);
+            if (!isMountedRef.current || abort.signal.aborted) return;
             if (response.ok) {
-                const data = await response.json();
-                if (controller?.signal.aborted) return;
+                const data = await parseJsonSafe(response);
+                if (!isMountedRef.current || abort.signal.aborted || !data) return;
                 setRide(prev => ({
                     ...prev,
                     ...data,
@@ -138,30 +133,32 @@ const BookRideScreen: React.FC<BookRideScreenProps> = ({ ride: initialRide, sear
                 }
             }
         } catch (err: any) {
-            if (err?.name === 'AbortError' || controller?.signal.aborted) return;
+            if (err?.name === 'AbortError' || abort.signal.aborted) return;
             console.error('Fetch ride details error:', err);
+        } finally {
+            abort.cleanup();
         }
     };
 
     const fetchRideDetailsRef = useRef(fetchRideDetails);
     fetchRideDetailsRef.current = fetchRideDetails;
 
+    const { triggerSync: triggerRideSync } = useVisibilityPolling({
+        enabled: isFocused && !loading && !showSuccessModal,
+        intervalMs: 9000, // Poll every 9s while focused, foregrounded, and idle
+        onPoll: () => fetchRideDetailsRef.current(),
+        onPause: () => pollAbortRef.current?.abort(),
+    });
+
+    const prevRideIdRef = useRef(initialRide.id);
     useEffect(() => {
-        if (!isFocused || !isAppActive || loading || showSuccessModal) {
-            pollAbortRef.current?.abort();
-            return;
+        if (prevRideIdRef.current !== initialRide.id) {
+            prevRideIdRef.current = initialRide.id;
+            if (isFocused && !loading && !showSuccessModal) {
+                void triggerRideSync();
+            }
         }
-        fetchRideDetailsRef.current();
-        const interval = setInterval(() => {
-            if (Platform.OS === 'web' && typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-            if (Platform.OS !== 'web' && AppState.currentState !== 'active') return;
-            fetchRideDetailsRef.current();
-        }, 5000); // Poll every 5 seconds while focused, active, and idle
-        return () => {
-            clearInterval(interval);
-            pollAbortRef.current?.abort();
-        };
-    }, [initialRide.id, isFocused, isAppActive, loading, showSuccessModal]);
+    }, [initialRide.id, isFocused, loading, showSuccessModal, triggerRideSync]);
 
     const toggleSeat = (index: number) => {
         if (selectedSeats.includes(index)) {
@@ -199,39 +196,51 @@ const BookRideScreen: React.FC<BookRideScreenProps> = ({ ride: initialRide, sear
             }, logout);
 
             if (response.ok) {
-                const data = await response.json().catch(() => ({}));
+                const data = await parseJsonSafe(response);
                 const rawServerId = data?.bookingId || data?.id || data?._id;
-                const formattedId = rawServerId
-                    ? (/^(RA|GO)-/i.test(String(rawServerId))
-                        ? String(rawServerId).toUpperCase()
-                        : `RA-${String(rawServerId).slice(-4).toUpperCase()}`)
-                    : `RA-${Math.floor(1000 + Math.random() * 9000)}`;
-                setBookingId(formattedId);
-                setShowSuccessModal(true);
+                if (!rawServerId) {
+                    notify(
+                        t('common.error'),
+                        'Booking confirmation was incomplete. Please refresh your trips before retrying.'
+                    );
+                    fetchRideDetailsRef.current();
+                    return;
+                }
+                const formattedId = /^(RA|GO)-/i.test(String(rawServerId))
+                    ? String(rawServerId).toUpperCase()
+                    : `RA-${String(rawServerId).slice(-4).toUpperCase()}`;
+                if (isMountedRef.current) {
+                    setBookingId(formattedId);
+                    setShowSuccessModal(true);
+                }
             } else {
-                const errorData = await response.json().catch(() => ({}));
-                const errorMsg = errorData.error || t('book.failBook') || 'Failed to book ride';
+                const errorData = await parseJsonSafe(response);
+                const errorMsg = getApiErrorMessage(errorData, t('book.failBook') || 'Failed to book ride', response);
                 notify(t('common.error'), errorMsg);
+                fetchRideDetailsRef.current();
             }
         } catch (err) {
             console.error('Booking error:', err);
             const errStr = t('book.errorConnect') || 'Error connecting to server';
             notify(t('common.error'), errStr);
+            fetchRideDetailsRef.current();
         } finally {
             submittingRef.current = false;
-            setLoading(false);
+            if (isMountedRef.current) {
+                setLoading(false);
+            }
         }
     };
 
     return (
         <ScrollView style={[styles.container, { backgroundColor: colors.background }]}>
-            <View style={styles.header}>
-                <TouchableOpacity onPress={onBack}>
-                    <Text style={[styles.backText, { color: colors.textColor }]}>{t('common.back')}</Text>
-                </TouchableOpacity>
-                <Text style={[styles.title, { color: colors.textColor }]}>{t('book.bookMySeat')}</Text>
-                <View style={{ width: 40 }} />
-            </View>
+            <ScreenHeader
+                title={t('book.bookMySeat')}
+                onBack={onBack}
+                align="center"
+                style={styles.header}
+                titleStyle={styles.title}
+            />
 
             <View style={styles.content}>
                 {(effectivePickup || effectiveDropoff) ? (
@@ -314,7 +323,7 @@ const BookRideScreen: React.FC<BookRideScreenProps> = ({ ride: initialRide, sear
                 visible={showSuccessModal}
                 transparent={true}
                 animationType="fade"
-                onRequestClose={() => { }}>
+                onRequestClose={dismissSuccessModal}>
                 <View style={styles.modalOverlay}>
                     <View style={[styles.modalContent, { backgroundColor: colors.background }]}>
                         <View style={styles.successIconContainer}>
@@ -345,10 +354,7 @@ const BookRideScreen: React.FC<BookRideScreenProps> = ({ ride: initialRide, sear
 
                         <TouchableOpacity
                             style={styles.returnHomeBtn}
-                            onPress={() => {
-                                setShowSuccessModal(false);
-                                onBookingComplete();
-                            }}>
+                            onPress={dismissSuccessModal}>
                             <Text style={styles.returnHomeBtnText}>{t('common.ok')}</Text>
                         </TouchableOpacity>
                     </View>
@@ -361,21 +367,13 @@ const BookRideScreen: React.FC<BookRideScreenProps> = ({ ride: initialRide, sear
 const styles = StyleSheet.create({
     container: { flex: 1 },
     header: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between',
         paddingHorizontal: 20,
-        paddingVertical: 20,
-    },
-    backText: {
-        fontSize: 14,
-        fontWeight: 'bold',
-        opacity: 0.7,
+        paddingVertical: 16,
     },
     title: {
         fontSize: 18,
         fontWeight: 'bold',
-        letterSpacing: 2,
+        letterSpacing: 1.5,
     },
     content: {
         paddingHorizontal: 20,

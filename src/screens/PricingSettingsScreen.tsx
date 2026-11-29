@@ -7,22 +7,33 @@ import {
      ScrollView,
      TextInput,
      ActivityIndicator,
+     Platform,
 } from 'react-native';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useLanguage } from '../context/LanguageContext';
-import { apiRequest } from '../utils/api';
+import { apiRequest, getAuthSessionGeneration } from '../utils/api';
+import { parseJsonSafe, getApiErrorMessage } from '../utils/json';
 import { notify } from '../utils/notify';
 import Icon from 'react-native-vector-icons/Ionicons';
+import ScreenHeader from '../components/ScreenHeader';
 
 const PricingSettingsScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
      const { colors, isDark } = useTheme();
-     const { user, token, refreshToken, setAuth, logout } = useAuth();
+     const { user, refreshToken, setAuth, logout } = useAuth();
      const { t } = useLanguage();
      const [rate, setRate] = useState<string>(user?.vehicle?.rate_per_km?.toString() || '5');
      const [loading, setLoading] = useState(false);
      const savingRef = useRef(false);
+     const isMountedRef = useRef(true);
+
+     useEffect(() => {
+          isMountedRef.current = true;
+          return () => {
+               isMountedRef.current = false;
+          };
+     }, []);
 
      useEffect(() => {
           if (user?.vehicle?.rate_per_km !== undefined && user?.vehicle?.rate_per_km !== null) {
@@ -46,6 +57,7 @@ const PricingSettingsScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => 
 
           savingRef.current = true;
           setLoading(true);
+          const startGeneration = getAuthSessionGeneration();
           try {
                const updatedVehicle = {
                     ...user.vehicle,
@@ -61,33 +73,47 @@ const PricingSettingsScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => 
                     }),
                }, logout);
 
+               if (getAuthSessionGeneration() !== startGeneration) {
+                    return;
+               }
+
                if (response.ok) {
-                    const latestToken = (await AsyncStorage.getItem('auth_token').catch(() => null)) || token;
-                    const latestRefresh = (await AsyncStorage.getItem('auth_refresh_token').catch(() => null)) || refreshToken;
+                    const latestToken = await AsyncStorage.getItem('auth_token').catch(() => null);
+                    if (!latestToken || getAuthSessionGeneration() !== startGeneration) {
+                         return;
+                    }
+                    const latestRefresh = (await AsyncStorage.getItem('auth_refresh_token').catch(() => null)) ?? refreshToken;
                     await setAuth(latestToken, latestRefresh, { ...user!, vehicle: updatedVehicle });
-                    notify('Success', 'Pricing rate updated successfully');
-                    onBack();
+                    if (isMountedRef.current) {
+                         notify('Success', 'Pricing rate updated successfully');
+                         onBack();
+                    }
                } else {
-                    const data = await response.json().catch(() => ({}));
-                    notify(t('common.error'), data.error || 'Failed to update rate');
+                    const data = await parseJsonSafe(response);
+                    if (isMountedRef.current) {
+                         notify(t('common.error'), getApiErrorMessage(data, 'Failed to update rate', response));
+                    }
                }
           } catch (err) {
                console.error('Update rate error:', err);
-               notify(t('common.error'), 'Connection error. Please try again.');
+               if (isMountedRef.current && getAuthSessionGeneration() === startGeneration) {
+                    notify(t('common.error'), 'Connection error. Please try again.');
+               }
           } finally {
                savingRef.current = false;
-               setLoading(false);
+               if (isMountedRef.current) {
+                    setLoading(false);
+               }
           }
      };
 
      return (
           <ScrollView style={[styles.container, { backgroundColor: colors.background }]}>
-               <View style={styles.header}>
-                    <TouchableOpacity onPress={onBack} style={styles.backButton}>
-                         <Icon name="chevron-back" size={28} color={colors.primary} />
-                    </TouchableOpacity>
-                    <Text style={[styles.title, { color: colors.textColor }]}>{t('account.pricingSettings')}</Text>
-               </View>
+               <ScreenHeader
+                    title={t('account.pricingSettings')}
+                    onBack={onBack}
+                    style={styles.header}
+               />
 
                <View style={styles.content}>
                     <View style={[styles.card, { backgroundColor: colors.cardColor, borderColor: colors.borderColor }]}>
@@ -134,9 +160,7 @@ const PricingSettingsScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => 
 
 const styles = StyleSheet.create({
      container: { flex: 1 },
-     header: { flexDirection: 'row', alignItems: 'center', padding: 20, paddingTop: 40 },
-     backButton: { marginRight: 16 },
-     title: { fontSize: 24, fontWeight: 'bold' },
+     header: { paddingHorizontal: 20, paddingTop: Platform.OS === 'web' ? 20 : 40, paddingBottom: 8 },
      content: { padding: 20 },
      card: { borderRadius: 24, borderWidth: 1, padding: 24, alignItems: 'center' },
      iconContainer: { marginBottom: 20, width: 80, height: 80, borderRadius: 40, justifyContent: 'center', alignItems: 'center' },

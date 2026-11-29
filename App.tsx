@@ -8,10 +8,8 @@ import {
   View,
   Text,
   TouchableOpacity,
-  Image,
   StyleSheet,
   Platform,
-  AppState,
 } from 'react-native';
 import { NavigationContainer, useNavigation } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
@@ -25,13 +23,15 @@ import { AuthProvider, useAuth } from './src/context/AuthContext';
 import { LanguageProvider, useLanguage } from './src/context/LanguageContext';
 // API_BASE is imported per-screen from './src/config/api' — not needed here
 import { apiRequest } from './src/utils/api';
+import { createRequestAbort, parseJsonSafe } from './src/utils/json';
+import { useVisibilityPolling } from './src/utils/polling';
 import LoginScreen from './src/screens/LoginScreen';
 import AdminDashboardScreen from './src/screens/admin/AdminDashboardScreen';
 import HomeScreen from './src/screens/HomeScreen';
 import TripsScreen from './src/screens/TripsScreen';
 import RequestsOverlay from './src/screens/RequestsOverlay';
 import AccountScreen from './src/screens/AccountScreen';
-import MapScreen from './src/screens/MapScreen';
+import BrandLogo from './src/components/BrandLogo';
 import ChatScreen from './src/screens/ChatScreen';
 import ResubmitDocsView from './src/screens/ResubmitDocsView';
 import Icon from 'react-native-vector-icons/Ionicons';
@@ -71,7 +71,7 @@ const linking = {
 const Tab = createBottomTabNavigator();
 
 // ─── Custom Header ───────────────────────────────────────────────────
-function AppHeader({ onToggleNotifications, notificationCount = 0, onPressLogo }: { onToggleNotifications?: () => void, notificationCount?: number, onPressLogo?: () => void }) {
+export function AppHeader({ onToggleNotifications, notificationCount = 0, onPressLogo }: { onToggleNotifications?: () => void, notificationCount?: number, onPressLogo?: () => void }) {
   const { isDark, toggleTheme, colors } = useTheme();
   const insets = useSafeAreaInsets();
   const { user } = useAuth();
@@ -95,23 +95,13 @@ function AppHeader({ onToggleNotifications, notificationCount = 0, onPressLogo }
         },
       ]}>
       {/* Clickable Logo and Title */}
-      <TouchableOpacity
+      <BrandLogo
+        size="md"
+        wordmarkColor={colors.primary}
         onPress={handlePressLogo}
-        style={headerStyles.brandContainer}
-        activeOpacity={0.7}
-        accessibilityRole="button"
-        accessibilityLabel="Go to Home page">
-        <View style={headerStyles.logoContainer}>
-          <Image
-            source={require('./src/assets/logo_brand.png')}
-            style={headerStyles.logo}
-            resizeMode="contain"
-          />
-        </View>
-        <Text style={[headerStyles.title, { color: colors.primary }]}>
-          GoRaahi
-        </Text>
-      </TouchableOpacity>
+        accessibilityLabel="Go to Home page"
+        testID="app-header-brand-logo"
+      />
 
       <View style={headerStyles.spacer} />
 
@@ -160,29 +150,6 @@ const headerStyles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: 16,
     paddingBottom: 16,
-  },
-  brandContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    ...(Platform.OS === 'web' ? ({ cursor: 'pointer' } as any) : {}),
-  },
-  logoContainer: {
-    width: 60,
-    height: 60,
-    borderRadius: 50,
-    backgroundColor: 'transparent',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  logo: {
-    width: 100,
-    height: 100,
-  },
-  title: {
-    fontSize: 28,
-    fontWeight: '700',
-    marginLeft: 10,
-    letterSpacing: -0.5,
   },
   spacer: {
     flex: 1,
@@ -251,8 +218,28 @@ const tabIcons: Record<string, { default: string; focused: string }> = {
   Account: { default: 'person-outline', focused: 'person' },
 };
 
+export const MAIN_TABS_POLL_INTERVAL_MS = 25000;
+
+export function shouldMainTabsPoll(opts: {
+  token: string | null;
+  notificationsVisible: boolean;
+  activeChat: boolean;
+  rekycVisible: boolean;
+  bookRideActive: boolean;
+  currentRoute: string;
+  isParcelModeActive: boolean;
+}): boolean {
+  if (!opts.token) return false;
+  if (opts.notificationsVisible || opts.activeChat || opts.rekycVisible || opts.bookRideActive) {
+    return false;
+  }
+  if (opts.currentRoute === 'History') return false;
+  if (opts.currentRoute === 'Trips' && !opts.isParcelModeActive) return false;
+  return true;
+}
+
 // ─── Main Tab Navigator ──────────────────────────────────────────────
-function MainTabs() {
+export function MainTabs() {
   const { colors, isDark } = useTheme();
   const { user, token, logout } = useAuth();
   const { t } = useLanguage();
@@ -260,22 +247,36 @@ function MainTabs() {
   const [notificationCount, setNotificationCount] = useState(0);
   const [activeChat, setActiveChat] = useState<any>(null);
   const [rekycVisible, setRekycVisible] = useState(false);
+  const [bookRideActive, setBookRideActive] = useState(false);
   const [parcelMode, setParcelMode] = useState(false);
   const [currentRoute, setCurrentRoute] = useState('Home');
   const insets = useSafeAreaInsets();
-  const tabNavRef = useRef<any>(null);
   const navigation = useNavigation();
 
   const isDriver = user?.role === 'driver';
+  const isParcelModeActive = user?.role === 'parceller' || parcelMode;
+  const mainPollEnabled = shouldMainTabsPoll({
+    token,
+    notificationsVisible,
+    activeChat: Boolean(activeChat),
+    rekycVisible,
+    bookRideActive,
+    currentRoute,
+    isParcelModeActive,
+  });
+
   const notificationsVisibleRef = useRef(notificationsVisible);
   notificationsVisibleRef.current = notificationsVisible;
   const activeChatRef = useRef(activeChat);
   activeChatRef.current = activeChat;
   const rekycVisibleRef = useRef(rekycVisible);
   rekycVisibleRef.current = rekycVisible;
+  const mainPollEnabledRef = useRef(mainPollEnabled);
+  mainPollEnabledRef.current = mainPollEnabled;
   const isMountedRef = useRef(true);
   const notifEpochRef = useRef(0);
   const latestPollIdRef = useRef(0);
+  const pollAbortRef = useRef<AbortController | null>(null);
   const tokenRef = useRef(token);
   tokenRef.current = token;
   const isDriverRef = useRef(isDriver);
@@ -287,6 +288,7 @@ function MainTabs() {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      pollAbortRef.current?.abort();
     };
   }, []);
 
@@ -323,28 +325,6 @@ function MainTabs() {
     if (popHistory && hadOverlay) {
       popSubViewHistory();
     }
-  }, []);
-
-  const [isAppActive, setIsAppActive] = useState<boolean>(() => {
-    if (Platform.OS === 'web') {
-      return typeof document === 'undefined' || document.visibilityState === 'visible';
-    }
-    return AppState.currentState === 'active';
-  });
-
-  useEffect(() => {
-    if (Platform.OS === 'web') {
-      if (typeof document === 'undefined') return;
-      const handleVisibilityChange = () => {
-        setIsAppActive(document.visibilityState === 'visible');
-      };
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-      return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-    }
-    const sub = AppState.addEventListener('change', (nextState) => {
-      setIsAppActive(nextState === 'active');
-    });
-    return () => sub?.remove?.();
   }, []);
 
   // ─── FCM: register when authenticated, unregister on logout ─────────────
@@ -399,25 +379,58 @@ function MainTabs() {
   }, [user, openOverlay]);
 
   const fcmRegisteredTokenRef = useRef<string | null>(null);
+  const fcmRegisteredUserIdRef = useRef<string | null>(null);
   const activeTokenRef = useRef<string | null>(token);
   activeTokenRef.current = token;
+  const userId = user?.id ?? null;
+
+  const triggerNotificationSyncRef = useRef<() => Promise<void>>(async () => {});
+
+  const handleBackgroundPushHint = useCallback(() => {
+    if (mainPollEnabledRef.current) {
+      void triggerNotificationSyncRef.current();
+    }
+  }, []);
 
   useEffect(() => {
-    if (token && !fcmRegisteredTokenRef.current) {
-      fcmRegisteredTokenRef.current = token;
-      registerFCM(token, handleFCMNavigate);
+    if (token) {
+      const registeredUserChanged =
+        fcmRegisteredUserIdRef.current !== null && fcmRegisteredUserIdRef.current !== userId;
+      if (registeredUserChanged && fcmRegisteredTokenRef.current) {
+        const prevToken = fcmRegisteredTokenRef.current;
+        fcmRegisteredTokenRef.current = token;
+        fcmRegisteredUserIdRef.current = userId;
+        unregisterFCM(prevToken).finally(() => {
+          if (isMountedRef.current && activeTokenRef.current === token) {
+            registerFCM(token, handleFCMNavigate, {
+              onPushReceived: handleBackgroundPushHint,
+            });
+          }
+        });
+      } else if (!fcmRegisteredTokenRef.current) {
+        fcmRegisteredTokenRef.current = token;
+        fcmRegisteredUserIdRef.current = userId;
+        registerFCM(token, handleFCMNavigate, {
+          onPushReceived: handleBackgroundPushHint,
+        });
+      } else {
+        // Same user after access-token refresh: track latest bearer token without teardown
+        fcmRegisteredTokenRef.current = token;
+      }
     } else if (!token && fcmRegisteredTokenRef.current) {
       const lastToken = fcmRegisteredTokenRef.current;
       fcmRegisteredTokenRef.current = null;
+      fcmRegisteredUserIdRef.current = null;
       unregisterFCM(lastToken);
     }
-  }, [token, handleFCMNavigate]);
+  }, [token, userId, handleFCMNavigate, handleBackgroundPushHint]);
 
   useEffect(() => {
     return () => {
       if (fcmRegisteredTokenRef.current) {
         const lastToken = activeTokenRef.current || fcmRegisteredTokenRef.current;
         fcmRegisteredTokenRef.current = null;
+        fcmRegisteredUserIdRef.current = null;
         unregisterFCM(lastToken);
       }
     };
@@ -430,6 +443,9 @@ function MainTabs() {
   });
 
   const fetchNotificationCount = useCallback(async () => {
+    pollAbortRef.current?.abort();
+    const abort = createRequestAbort(12000);
+    pollAbortRef.current = abort.controller;
     try {
       const currentToken = tokenRef.current;
       if (!currentToken) return;
@@ -437,13 +453,14 @@ function MainTabs() {
       const startEpoch = notifEpochRef.current;
       const driver = isDriverRef.current;
       const endpoint = driver ? '/api/rides/requests' : '/api/rides/bookings';
-      const response = await apiRequest(endpoint, {}, logoutRef.current);
+      const response = await apiRequest(endpoint, { signal: abort.signal }, logoutRef.current);
+      if (!isMountedRef.current || abort.signal.aborted) return;
 
       let reqCount = 0;
       let unreadChatTotal = 0;
 
       if (response.ok) {
-        const data = await response.json() || [];
+        const data = (await parseJsonSafe<any[]>(response)) || [];
         // Filter: Driver sees UNVIEWED 'pending' reqs, Passenger sees UNVIEWED 'accepted' or 'rejected'
         reqCount = data.filter((b: any) =>
           driver
@@ -458,41 +475,54 @@ function MainTabs() {
       // Also count unread system notifications (e.g. document approved/rejected)
       let systemNotifCount = 0;
       try {
-        const notifResponse = await apiRequest('/api/notifications/', {}, logoutRef.current);
+        const notifResponse = await apiRequest('/api/notifications/', { signal: abort.signal }, logoutRef.current);
         if (notifResponse.ok) {
-          const notifs = await notifResponse.json() || [];
+          const notifs = (await parseJsonSafe<any[]>(notifResponse)) || [];
           systemNotifCount = notifs.filter((n: any) => !n.read).length;
         }
       } catch (_) { /* ignore */ }
 
-      if (!isMountedRef.current || notifEpochRef.current !== startEpoch || latestPollIdRef.current !== pollId) {
+      if (!isMountedRef.current || abort.signal.aborted || notifEpochRef.current !== startEpoch || latestPollIdRef.current !== pollId) {
         return;
       }
       setNotificationCount(reqCount + unreadChatTotal + systemNotifCount);
-    } catch (err) {
-      console.error('Badge poll fail:', err);
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.error('Badge poll fail:', err);
+      }
+    } finally {
+      abort.cleanup();
     }
   }, []);
 
-  useEffect(() => {
-    if (!token || !isAppActive) return;
-    fetchNotificationCount();
-    const interval = setInterval(() => {
-      if (Platform.OS === 'web' && typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      if (Platform.OS !== 'web' && AppState.currentState !== 'active') return;
-      fetchNotificationCount();
-    }, 10000);
-    return () => clearInterval(interval);
-  }, [user, token, isAppActive, fetchNotificationCount]);
+  const fetchNotificationCountRef = useRef(fetchNotificationCount);
+  fetchNotificationCountRef.current = fetchNotificationCount;
+
+  const { triggerSync: triggerNotificationSync } = useVisibilityPolling({
+    enabled: mainPollEnabled,
+    intervalMs: MAIN_TABS_POLL_INTERVAL_MS,
+    onPoll: () => fetchNotificationCountRef.current(),
+    onPause: () => pollAbortRef.current?.abort(),
+  });
+  triggerNotificationSyncRef.current = triggerNotificationSync;
+
+  const handleRideActivity = useCallback(() => {
+    if (tokenRef.current) {
+      void triggerNotificationSync();
+    }
+  }, [triggerNotificationSync]);
 
   const handleMarkViewed = async () => {
     try {
       if (!tokenRef.current) return;
-      notifEpochRef.current += 1;
-      setNotificationCount(0);
-      await apiRequest(`/api/rides/viewed?role=${isDriverRef.current ? 'driver' : 'passenger'}`, {
+      const startEpoch = notifEpochRef.current;
+      const res = await apiRequest(`/api/rides/viewed?role=${isDriverRef.current ? 'driver' : 'passenger'}`, {
         method: 'POST'
       }, logoutRef.current);
+      if (res.ok && isMountedRef.current && notifEpochRef.current === startEpoch) {
+        notifEpochRef.current += 1;
+        setNotificationCount(0);
+      }
     } catch (err) {
       console.error('Mark viewed fail:', err);
     }
@@ -563,7 +593,14 @@ function MainTabs() {
         })}
       >
         <Tab.Screen name="Home">
-          {props => <HomeScreen {...props} setParcelMode={setParcelMode} />}
+          {props => (
+            <HomeScreen
+              {...props}
+              setParcelMode={setParcelMode}
+              onBookRideActiveChange={setBookRideActive}
+              onRideActivity={handleRideActivity}
+            />
+          )}
         </Tab.Screen>
         <Tab.Screen
           name="Trips"
@@ -657,6 +694,23 @@ const tabStyles = StyleSheet.create({
   }
 });
 
+export type RootRoute = 'loading' | 'welcome' | 'login' | 'admin' | 'main';
+
+export function resolveRootRoute(opts: {
+  isInitialLoading: boolean;
+  isAuthenticated: boolean;
+  welcomeDone: boolean;
+  user?: { name?: string | null; role?: string | null } | null;
+}): RootRoute {
+  if (opts.isInitialLoading) return 'loading';
+  if (!opts.isAuthenticated && !opts.welcomeDone) return 'welcome';
+  if (!opts.isAuthenticated) return 'login';
+  // Admins proceed directly to AdminDashboardScreen even if profile name isn't set yet
+  if (opts.user?.role === 'admin') return 'admin';
+  if (!opts.user?.name || !opts.user?.role) return 'login';
+  return 'main';
+}
+
 function RootApp() {
   const { isAuthenticated, user, isInitialLoading } = useAuth();
   const { isDark } = useTheme();
@@ -672,7 +726,8 @@ function RootApp() {
     if (isAuthenticated && Platform.OS === 'web' && typeof window !== 'undefined') {
       const subView = window.history.state?.subView;
       if (typeof subView === 'string' && subView.startsWith('login')) {
-        window.history.replaceState({}, document.title, window.location.pathname + window.location.search);
+        const pageTitle = typeof document !== 'undefined' ? document.title : '';
+        window.history.replaceState({}, pageTitle, window.location.pathname + window.location.search);
       }
     }
   }, [isAuthenticated]);
@@ -681,7 +736,9 @@ function RootApp() {
     setWelcomeDone(false);
   });
 
-  if (isInitialLoading) {
+  const route = resolveRootRoute({ isInitialLoading, isAuthenticated, welcomeDone, user });
+
+  if (route === 'loading') {
     return (
       <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
         <WelcomeScreen onGetStarted={() => { }} />
@@ -689,14 +746,14 @@ function RootApp() {
     );
   }
 
-  if (!isAuthenticated && !welcomeDone) {
+  if (route === 'welcome') {
     return <WelcomeScreen onGetStarted={() => {
       pushSubViewHistory('login');
       setWelcomeDone(true);
     }} />;
   }
 
-  if (!isAuthenticated || (!user?.name || !user?.role)) {
+  if (route === 'login') {
     return (
       <View style={{ flex: 1 }}>
         <StatusBar barStyle="light-content" />
@@ -706,7 +763,7 @@ function RootApp() {
   }
 
   // Admin users get the dedicated admin dashboard
-  if (user?.role === 'admin') {
+  if (route === 'admin') {
     return (
       <View style={{ flex: 1 }}>
         <StatusBar barStyle="light-content" />

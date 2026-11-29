@@ -18,12 +18,26 @@ import { useTheme } from '../context/ThemeContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import Icon from 'react-native-vector-icons/Ionicons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { API_BASE } from '../apiConfig';
 import LocationInput from '../components/LocationInput';
-import { apiRequest } from '../utils/api';
+import { searchLocationSuggestions } from '../services/locationSearch';
+import { parseValidCoordinates } from '../utils/fuzzyLocation';
+import { apiRequest, getAuthSessionGeneration } from '../utils/api';
+import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../utils/json';
 import { uploadDocumentFile, notify } from '../utils/documentUpload';
-import { saveFormDraft, loadFormDraft, clearFormDraft } from '../utils/formDraftStorage';
+import {
+    saveFormDraft,
+    loadFormDraft,
+    clearFormDraft,
+    getTodayDisplayDate,
+    resolveDraftDate,
+    isTodayOrFutureDisplayDate,
+} from '../utils/formDraftStorage';
 import { pushSubViewHistory, popSubViewHistory, useBrowserBack } from '../utils/browserHistory';
+import { FORM_LABEL_TYPOGRAPHY, FORM_INPUT_TEXT_TYPOGRAPHY } from '../styles/formTypography';
+import BackButton from '../components/BackButton';
+import ScreenHeader from '../components/ScreenHeader';
 
 const { width } = Dimensions.get('window');
 
@@ -52,52 +66,78 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
     const geocodingRef = useRef(false);
     const fetchingRidesRef = useRef(false);
     const submittingRef = useRef(false);
+    const isMountedRef = useRef(true);
+    const roadMetricsAbortRef = useRef<AbortController | null>(null);
+    const userRef = useRef(user);
+    userRef.current = user;
+    const draftScope = user?.id || null;
+    const prevDraftScopeRef = useRef(draftScope);
+
+    React.useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            roadMetricsAbortRef.current?.abort();
+        };
+    }, []);
 
     // Form state - Step 1
-    const [pickup, setPickup] = useState(() => loadFormDraft('parcel_pickup', ''));
-    const [dropoff, setDropoff] = useState(() => loadFormDraft('parcel_dropoff', ''));
+    const [pickup, setPickup] = useState(() => loadFormDraft('parcel_pickup', '', draftScope));
+    const [dropoff, setDropoff] = useState(() => loadFormDraft('parcel_dropoff', '', draftScope));
     const [pickupCoords, setPickupCoords] = useState<[number, number] | null>(null);
     const [dropoffCoords, setDropoffCoords] = useState<[number, number] | null>(null);
     const [roadDistance, setRoadDistance] = useState<number | null>(null);
     const [roadDuration, setRoadDuration] = useState<number | null>(null);
-    const [selectedDate, setSelectedDate] = useState(() => {
-        const defaultDate = (() => {
-            const today = new Date();
-            const dd = String(today.getDate()).padStart(2, '0');
-            const mm = String(today.getMonth() + 1).padStart(2, '0');
-            const yyyy = today.getFullYear();
-            return `${dd}/${mm}/${yyyy}`;
-        })();
-        return loadFormDraft('parcel_date', defaultDate);
-    });
+    const [selectedDate, setSelectedDate] = useState(() =>
+        resolveDraftDate(loadFormDraft('parcel_date', getTodayDisplayDate(), draftScope))
+    );
     const [showCalendar, setShowCalendar] = useState(false);
     const [calendarMonth, setCalendarMonth] = useState(new Date().getMonth());
     const [calendarYear, setCalendarYear] = useState(new Date().getFullYear());
     const [selectedSize, setSelectedSize] = useState<'small' | 'medium' | 'large'>('medium');
 
     // Form state - Step 2 (Recipient Details)
-    const [recipientName, setRecipientName] = useState(() => loadFormDraft('parcel_recipientName', ''));
-    const [contactNumber, setContactNumber] = useState(() => loadFormDraft('parcel_contactNumber', ''));
-    const [dropLocation, setDropLocation] = useState(() => loadFormDraft('parcel_dropLocation', ''));
-    const [notes, setNotes] = useState(() => loadFormDraft('parcel_notes', ''));
+    const [recipientName, setRecipientName] = useState(() => loadFormDraft('parcel_recipientName', '', draftScope));
+    const [contactNumber, setContactNumber] = useState(() => loadFormDraft('parcel_contactNumber', '', draftScope));
+    const [dropLocation, setDropLocation] = useState(() => loadFormDraft('parcel_dropLocation', '', draftScope));
+    const [notes, setNotes] = useState(() => loadFormDraft('parcel_notes', '', draftScope));
     const [parcelPhoto, setParcelPhoto] = useState<string | null>(null);
 
-    // Save draft state to sessionStorage
-    React.useEffect(() => { saveFormDraft('parcel_pickup', pickup); }, [pickup]);
-    React.useEffect(() => { saveFormDraft('parcel_dropoff', dropoff); }, [dropoff]);
-    React.useEffect(() => { saveFormDraft('parcel_date', selectedDate); }, [selectedDate]);
-    React.useEffect(() => { saveFormDraft('parcel_recipientName', recipientName); }, [recipientName]);
-    React.useEffect(() => { saveFormDraft('parcel_contactNumber', contactNumber); }, [contactNumber]);
-    React.useEffect(() => { saveFormDraft('parcel_dropLocation', dropLocation); }, [dropLocation]);
-    React.useEffect(() => { saveFormDraft('parcel_notes', notes); }, [notes]);
+    // Reload user-scoped drafts if authenticated user switches
+    React.useEffect(() => {
+        if (prevDraftScopeRef.current !== draftScope) {
+            prevDraftScopeRef.current = draftScope;
+            setPickup(loadFormDraft('parcel_pickup', '', draftScope));
+            setDropoff(loadFormDraft('parcel_dropoff', '', draftScope));
+            setPickupCoords(null);
+            setDropoffCoords(null);
+            setRoadDistance(null);
+            setRoadDuration(null);
+            setSelectedDate(resolveDraftDate(loadFormDraft('parcel_date', getTodayDisplayDate(), draftScope)));
+            setRecipientName(loadFormDraft('parcel_recipientName', '', draftScope));
+            setContactNumber(loadFormDraft('parcel_contactNumber', '', draftScope));
+            setDropLocation(loadFormDraft('parcel_dropLocation', '', draftScope));
+            setNotes(loadFormDraft('parcel_notes', '', draftScope));
+        }
+    }, [draftScope]);
+
+    // Save draft state to sessionStorage (scoped by user ID)
+    React.useEffect(() => { saveFormDraft('parcel_pickup', pickup, draftScope); }, [pickup, draftScope]);
+    React.useEffect(() => { saveFormDraft('parcel_dropoff', dropoff, draftScope); }, [dropoff, draftScope]);
+    React.useEffect(() => { saveFormDraft('parcel_date', selectedDate, draftScope); }, [selectedDate, draftScope]);
+    React.useEffect(() => { saveFormDraft('parcel_recipientName', recipientName, draftScope); }, [recipientName, draftScope]);
+    React.useEffect(() => { saveFormDraft('parcel_contactNumber', contactNumber, draftScope); }, [contactNumber, draftScope]);
+    React.useEffect(() => { saveFormDraft('parcel_dropLocation', dropLocation, draftScope); }, [dropLocation, draftScope]);
+    React.useEffect(() => { saveFormDraft('parcel_notes', notes, draftScope); }, [notes, draftScope]);
 
     const clearParcelDrafts = () => {
-        clearFormDraft('parcel_pickup');
-        clearFormDraft('parcel_dropoff');
-        clearFormDraft('parcel_recipientName');
-        clearFormDraft('parcel_contactNumber');
-        clearFormDraft('parcel_dropLocation');
-        clearFormDraft('parcel_notes');
+        clearFormDraft('parcel_pickup', draftScope);
+        clearFormDraft('parcel_dropoff', draftScope);
+        clearFormDraft('parcel_date', draftScope);
+        clearFormDraft('parcel_recipientName', draftScope);
+        clearFormDraft('parcel_contactNumber', draftScope);
+        clearFormDraft('parcel_dropLocation', draftScope);
+        clearFormDraft('parcel_notes', draftScope);
     };
 
     const navigateToStep = (newStep: ParcelStep) => {
@@ -146,18 +186,31 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
     const pickupLabelColor = isDark ? '#00FFFF' : '#5B4FFF';
     const dropoffLabelColor = isDark ? '#FF4081' : '#5B4FFF';
 
-    const fetchRoadMetrics = async (from: [number, number], to: [number, number]) => {
+    const fetchRoadMetrics = async (from: [number, number], to: [number, number]): Promise<number | null> => {
+        roadMetricsAbortRef.current?.abort();
+        const abort = createRequestAbort(10000);
+        roadMetricsAbortRef.current = abort.controller;
         try {
             const url = `https://router.project-osrm.org/route/v1/driving/${from[1]},${from[0]};${to[1]},${to[0]}?overview=false`;
-            const res = await fetch(url);
-            const data = await res.json();
-            if (data.routes && data.routes.length > 0) {
-                const route = data.routes[0];
-                setRoadDistance(Math.round(route.distance / 1000)); // KM
-                setRoadDuration(Math.round(route.duration / 3600) || 1); // Hours (min 1)
+            const res = await fetch(url, { signal: abort.signal });
+            if (!res.ok || abort.signal.aborted) return null;
+            const data = await parseJsonSafe(res);
+            if (abort.signal.aborted || !data?.routes || data.routes.length === 0) return null;
+            const route = data.routes[0];
+            const km = Math.max(1, Math.round(route.distance / 1000));
+            const hrs = Math.max(1, Math.round(route.duration / 3600) || 1);
+            if (isMountedRef.current) {
+                setRoadDistance(km);
+                setRoadDuration(hrs);
             }
-        } catch (e) {
-            console.error("Failed to fetch road metrics", e);
+            return km;
+        } catch (e: any) {
+            if (e?.name !== 'AbortError') {
+                console.error("Failed to fetch road metrics", e);
+            }
+            return null;
+        } finally {
+            abort.cleanup();
         }
     };
 
@@ -189,11 +242,11 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
         const segmentKm = ride?.segmentDistanceKm && ride.segmentDistanceKm > 0
             ? Math.round(ride.segmentDistanceKm)
             : null;
-        // Use segment distance when available, then real road distance, otherwise fallback to estimates
-        const distance = segmentKm !== null ? segmentKm : (roadDistance !== null ? roadDistance : 35);
+        // Require verified segment or road distance; never fall back to arbitrary hardcoded KM
+        const distance = segmentKm !== null ? segmentKm : (roadDistance !== null ? roadDistance : 0);
         const durationHours = segmentKm !== null
             ? Math.max(1, Math.ceil(distance / 30))
-            : (roadDuration !== null ? roadDuration : Math.ceil(distance / 30) + 1);
+            : (roadDuration !== null ? roadDuration : (distance > 0 ? Math.ceil(distance / 30) + 1 : 1));
 
         // Calculate Arrival Time
         let arrivalTime = '—';
@@ -242,18 +295,21 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                 : selectedDate.trim();
             const endpoint = `/api/rides/available?pickup=${encodeURIComponent(pickup.trim())}&dropoff=${encodeURIComponent(dropoff.trim())}&date=${encodeURIComponent(apiDate)}`;
             const response = await apiRequest(endpoint, {}, logout);
-            const data = await response.json().catch(() => ({}));
+            const data = await parseJsonSafe(response);
+            if (!isMountedRef.current) return;
             if (response.ok) {
                 setAvailableRides(Array.isArray(data) ? data : []);
                 navigateToStep('rides');
             } else {
-                notify(t('common.error'), data.error || 'Failed to fetch vehicles');
+                notify(t('common.error'), getApiErrorMessage(data, 'Failed to fetch vehicles', response));
             }
         } catch (err) {
             notify(t('common.error'), 'Connection error');
         } finally {
             fetchingRidesRef.current = false;
-            setFetchingRides(false);
+            if (isMountedRef.current) {
+                setFetchingRides(false);
+            }
         }
     };
 
@@ -271,19 +327,39 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                         notify(t('common.error'), 'Image must be under 5MB.');
                         return;
                     }
+                    const startGeneration = getAuthSessionGeneration();
                     setUploadingPhoto(true);
                     try {
                         const url = await uploadDocumentFile(file, token, {
                             refreshToken,
-                            onTokenRefreshed: async (newToken: string) => {
-                                await setAuth(newToken, refreshToken, user);
+                            onTokenRefreshed: async (newToken: string, newRefreshToken?: string | null) => {
+                                if (getAuthSessionGeneration() !== startGeneration) return;
+                                const latestStoredToken = await AsyncStorage.getItem('auth_token').catch(() => null);
+                                const latestUser = userRef.current;
+                                if (!latestStoredToken || !latestUser || getAuthSessionGeneration() !== startGeneration) return;
+                                const latestRefresh =
+                                    newRefreshToken ??
+                                    (await AsyncStorage.getItem('auth_refresh_token').catch(() => null)) ??
+                                    refreshToken;
+                                await setAuth(newToken, latestRefresh, latestUser);
+                            },
+                            onAuthFailure: () => {
+                                if (getAuthSessionGeneration() === startGeneration) {
+                                    logout();
+                                }
                             },
                         });
-                        setParcelPhoto(url);
+                        if (isMountedRef.current && getAuthSessionGeneration() === startGeneration) {
+                            setParcelPhoto(url);
+                        }
                     } catch (err: any) {
-                        notify(t('common.error'), err?.message || 'Upload failed');
+                        if (isMountedRef.current && getAuthSessionGeneration() === startGeneration) {
+                            notify(t('common.error'), err?.message || 'Upload failed');
+                        }
                     } finally {
-                        setUploadingPhoto(false);
+                        if (isMountedRef.current) {
+                            setUploadingPhoto(false);
+                        }
                     }
                 }
             };
@@ -320,14 +396,18 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
         const effectivePickup = getEffectivePickup(selectedRide);
         const effectiveDropoff = getEffectiveDropoff(selectedRide);
 
+        const stats = getTravelStats(effectivePickup, effectiveDropoff, selectedRide.departureTime, selectedRide);
+        const distNum = parseInt(stats.distance, 10) || 0;
+        if (distNum <= 0) {
+            notify(t('common.error'), 'Route distance could not be verified. Please go back and re-select your route.');
+            return;
+        }
+        const calculatedPrice = calculateParcelPrice(distNum, selectedSize);
+
         submittingRef.current = true;
         setSubmitting(true);
         try {
             const rideId = selectedRide.id || selectedRide._id;
-            const stats = getTravelStats(effectivePickup, effectiveDropoff, selectedRide.departureTime, selectedRide);
-            const distNum = parseInt(stats.distance, 10) || 0;
-            const calculatedPrice = calculateParcelPrice(distNum, selectedSize);
-
             const response = await apiRequest(`/api/rides/${rideId}/book`, {
                 method: 'POST',
                 body: JSON.stringify({
@@ -346,27 +426,53 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
             }, logout);
 
             if (response.ok) {
-                const data = await response.json().catch(() => ({}));
-                const rawId = data.bookingId || data.id || data._id;
-                const displayId = rawId ? `RA-P-${String(rawId).slice(-4).toUpperCase()}` : 'Booked';
+                const data = await parseJsonSafe(response);
+                const rawId = data?.bookingId || data?.id || data?._id;
+                if (!rawId) {
+                    notify(
+                        t('common.error'),
+                        'Booking confirmation was incomplete. Please check your notifications before retrying.'
+                    );
+                    return;
+                }
+                const displayId = `RA-P-${String(rawId).slice(-4).toUpperCase()}`;
 
                 clearParcelDrafts();
+                if (isMountedRef.current) {
+                    setSelectedRide(null);
+                    setParcelPhoto(null);
+                    setPickup('');
+                    setDropoff('');
+                    setPickupCoords(null);
+                    setDropoffCoords(null);
+                    setRoadDistance(null);
+                    setRoadDuration(null);
+                    setRecipientName('');
+                    setContactNumber('');
+                    setDropLocation('');
+                    setNotes('');
+                    setStep('search');
+                }
                 notify(
                     t('common.success'),
-                    `Your parcel was successfully scheduled!\n\nBooking ID: ${displayId}\n\nYou can track this in your notifications.`,
-                    () => onBack && onBack()
+                    `Your parcel was successfully scheduled!\n\nBooking ID: ${displayId}\n\nYou can track this in your notifications.`
                 );
+                if (onBack) {
+                    onBack();
+                }
             } else {
-                const errorData = await response.json().catch(() => ({}));
+                const errorData = await parseJsonSafe(response);
                 console.error("Booking failed:", errorData);
-                notify(t('common.error'), errorData.error || 'Failed to schedule pickup. Please try again.');
+                notify(t('common.error'), getApiErrorMessage(errorData, 'Failed to schedule pickup. Please try again.', response));
             }
         } catch (err) {
             console.error("Booking catch error:", err);
             notify(t('common.error'), t('login.connectionError'));
         } finally {
             submittingRef.current = false;
-            setSubmitting(false);
+            if (isMountedRef.current) {
+                setSubmitting(false);
+            }
         }
     };
 
@@ -381,14 +487,12 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
 
         return (
             <View style={styles.content}>
-                <TouchableOpacity onPress={stepBack} style={styles.backButton}>
-                    <Text style={[styles.backText, { color: colors.primary }]}>← {t('common.back')}</Text>
-                </TouchableOpacity>
-
-                <Text style={[styles.title, { color: colors.textColor }]}>Price Calculator</Text>
-                <Text style={[styles.routeSummary, { color: colors.subtextColor }]}>
-                    {`${effectivePickup} → ${effectiveDropoff}`}
-                </Text>
+                <ScreenHeader
+                    title="Price Calculator"
+                    subtitle={`${effectivePickup} → ${effectiveDropoff}`}
+                    onBack={stepBack}
+                    style={styles.stepHeader}
+                />
 
                 {selectedRide.isPartialMatch && (
                     <View
@@ -475,17 +579,12 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
 
     const renderRecipientDetails = () => (
         <View style={styles.content}>
-            <TouchableOpacity onPress={stepBack} style={styles.backButton}>
-                <Text style={[styles.backText, { color: colors.primary }]}>
-                    ← {t('common.back')}
-                </Text>
-            </TouchableOpacity>
-
-            <Text style={[styles.title, { color: colors.textColor }]}>{t('parcel.recipientDetails')}</Text>
-            <View style={styles.spacer6} />
-            <Text style={[styles.routeSummary, { color: colors.subtextColor }]}>
-                {pickup} → {dropoff} · {t(`parcel.size${selectedSize.charAt(0).toUpperCase() + selectedSize.slice(1)}` as any)}
-            </Text>
+            <ScreenHeader
+                title={t('parcel.recipientDetails')}
+                subtitle={`${pickup} → ${dropoff} · ${t(`parcel.size${selectedSize.charAt(0).toUpperCase() + selectedSize.slice(1)}` as any)}`}
+                onBack={stepBack}
+                style={styles.stepHeader}
+            />
 
             <View style={styles.spacer24} />
 
@@ -515,7 +614,7 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
 
             {/* Form Fields */}
             <Text style={[styles.fieldLabel, { color: colors.subtextColor }]}>{t('parcel.recipientName')}</Text>
-            <View style={styles.spacer6} />
+            <View style={styles.spacer8} />
             <TextInput
                 style={[styles.input, { color: colors.textColor, backgroundColor: colors.inputFillColor, borderColor: colors.inputBorderColor }]}
                 value={recipientName}
@@ -527,7 +626,7 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
             <View style={styles.spacer16} />
 
             <Text style={[styles.fieldLabel, { color: colors.subtextColor }]}>{t('parcel.contactNumber')}</Text>
-            <View style={styles.spacer6} />
+            <View style={styles.spacer8} />
             <TextInput
                 style={[styles.input, { color: colors.textColor, backgroundColor: colors.inputFillColor, borderColor: colors.inputBorderColor }]}
                 value={contactNumber}
@@ -549,12 +648,16 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                 onChangeText={setDropLocation}
                 onSelect={(res) => setDropLocation(res.display_name)}
                 labelColor={colors.subtextColor}
+                field="landmark"
+                role="parceller"
+                userId={user?.id}
+                biasCoords={pickupCoords ? { lat: pickupCoords[0], lng: pickupCoords[1] } : null}
             />
 
             <View style={styles.spacer16} />
 
             <Text style={[styles.fieldLabel, { color: colors.subtextColor }]}>{t('parcel.notes')}</Text>
-            <View style={styles.spacer6} />
+            <View style={styles.spacer8} />
             <TextInput
                 style={[styles.input, { color: colors.textColor, backgroundColor: colors.inputFillColor, borderColor: colors.inputBorderColor, height: 100 }]}
                 value={notes}
@@ -618,17 +721,12 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
 
         return (
             <View style={styles.content}>
-                <TouchableOpacity onPress={stepBack} style={styles.backButton}>
-                    <Text style={[styles.backText, { color: colors.primary }]}>
-                        ← {t('common.back')}
-                    </Text>
-                </TouchableOpacity>
-
-                <Text style={[styles.title, { color: colors.textColor }]}>{t('available.title') || 'Select Vehicle'}</Text>
-                <View style={styles.spacer6} />
-                <Text style={[styles.routeSummary, { color: colors.subtextColor }]}>
-                    {pickup} → {dropoff} · {selectedDate}
-                </Text>
+                <ScreenHeader
+                    title={t('available.title') || 'Select Vehicle'}
+                    subtitle={`${pickup} → ${dropoff} · ${selectedDate}`}
+                    onBack={stepBack}
+                    style={styles.stepHeader}
+                />
 
                 <View style={styles.spacer24} />
 
@@ -638,11 +736,12 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                     <View style={{ alignItems: 'center', marginTop: 40 }}>
                         <Icon name="car-outline" size={64} color={colors.borderColor} />
                         <Text style={{ color: colors.subtextColor, marginTop: 16, fontSize: 16 }}>No vehicles available for this route.</Text>
-                        <TouchableOpacity
-                            style={{ marginTop: 24, padding: 12 }}
-                            onPress={stepBack}>
-                            <Text style={{ color: colors.primary, fontWeight: 'bold' }}>GO BACK & CHANGE DETAILS</Text>
-                        </TouchableOpacity>
+                        <BackButton
+                            variant="link"
+                            label="Go Back & Change Details"
+                            onPress={stepBack}
+                            style={{ marginTop: 20 }}
+                        />
                     </View>
                 ) : (
                     <ScrollView showsVerticalScrollIndicator={false}>
@@ -778,11 +877,11 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
             {step === 'details' ? renderRecipientDetails() : step === 'rides' ? renderRideSelection() : step === 'calculator' ? renderPriceCalculator() : (
                 <View style={styles.content}>
                     {onBack && (
-                        <TouchableOpacity onPress={onBack} style={styles.backButton}>
-                            <Text style={[styles.backText, { color: colors.primary }]}>
-                                {t('common.back')}
-                            </Text>
-                        </TouchableOpacity>
+                        <BackButton
+                            onPress={onBack}
+                            variant="pill"
+                            style={styles.backButton}
+                        />
                     )}
 
                     {/* Greeting */}
@@ -809,10 +908,14 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                             }}
                             onSelect={(res) => {
                                 setPickup(res.display_name);
-                                setPickupCoords([parseFloat(res.lat), parseFloat(res.lon)]);
+                                const coords = res.type !== 'custom' ? parseValidCoordinates(res.lat, res.lon) : null;
+                                setPickupCoords(coords ? [coords.lat, coords.lng] : null);
                             }}
                             labelColor={pickupLabelColor}
                             containerZIndex={3000}
+                            field="pickup"
+                            role="parceller"
+                            userId={user?.id}
                         />
 
                         <View style={styles.spacer14} />
@@ -828,10 +931,15 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                             }}
                             onSelect={(res) => {
                                 setDropoff(res.display_name);
-                                setDropoffCoords([parseFloat(res.lat), parseFloat(res.lon)]);
+                                const coords = res.type !== 'custom' ? parseValidCoordinates(res.lat, res.lon) : null;
+                                setDropoffCoords(coords ? [coords.lat, coords.lng] : null);
                             }}
                             labelColor={dropoffLabelColor}
                             containerZIndex={2000}
+                            field="dropoff"
+                            role="parceller"
+                            userId={user?.id}
+                            biasCoords={pickupCoords ? { lat: pickupCoords[0], lng: pickupCoords[1] } : null}
                         />
 
                         <View style={styles.spacer14} />
@@ -839,7 +947,7 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                         <Text style={[styles.fieldLabel, { color: colors.primary }]}>
                             {t('PICKUP DATE') || 'PICKUP DATE'}
                         </Text>
-                        <View style={styles.spacer6} />
+                        <View style={styles.spacer8} />
                         <TouchableOpacity
                             style={[
                                 styles.input,
@@ -862,10 +970,10 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                                 }
                                 setShowCalendar(true);
                             }}>
-                            <Text style={{ color: colors.textColor, fontSize: 16, fontWeight: '500' }}>
+                            <Text style={{ color: colors.textColor, ...FORM_INPUT_TEXT_TYPOGRAPHY }}>
                                 {selectedDate}
                             </Text>
-                            <Icon name="calendar-outline" size={24} color={colors.primary} />
+                            <Icon name="calendar-outline" size={20} color={colors.primary} />
                         </TouchableOpacity>
                     </View>
 
@@ -912,54 +1020,84 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
                         disabled={geocoding}
                         onPress={async () => {
                             if (geocodingRef.current) return;
-                            if (pickup.trim() && dropoff.trim()) {
-                                geocodingRef.current = true;
-                                setGeocoding(true);
-                                let pCoords = pickupCoords;
-                                let dCoords = dropoffCoords;
+                            if (!pickup.trim() || !dropoff.trim()) {
+                                notify(t('common.error'), 'Please enter pickup and dropoff locations.');
+                                return;
+                            }
+                            if (!isTodayOrFutureDisplayDate(selectedDate)) {
+                                notify(t('common.error'), 'Please select today or a future pickup date.');
+                                return;
+                            }
 
-                                try {
-                                    if (!pCoords) {
-                                        const res = await apiRequest(`/api/location/search?q=${encodeURIComponent(pickup.trim() + ', Uttarakhand, India')}`, {}, logout);
-                                        if (res.ok) {
-                                            const data = await res.json();
-                                            if (data && data.length > 0) {
-                                                pCoords = [parseFloat(data[0].lat), parseFloat(data[0].lon)];
-                                                setPickupCoords(pCoords);
-                                            }
-                                        }
-                                    }
-                                    if (!dCoords) {
-                                        const res = await apiRequest(`/api/location/search?q=${encodeURIComponent(dropoff.trim() + ', Uttarakhand, India')}`, {}, logout);
-                                        if (res.ok) {
-                                            const data = await res.json();
-                                            if (data && data.length > 0) {
-                                                dCoords = [parseFloat(data[0].lat), parseFloat(data[0].lon)];
-                                                setDropoffCoords(dCoords);
-                                            }
-                                        }
-                                    }
+                            geocodingRef.current = true;
+                            setGeocoding(true);
+                            let pCoords = pickupCoords;
+                            let dCoords = dropoffCoords;
+                            let resolvedDistanceKm = roadDistance;
 
-                                    if (pCoords && dCoords) {
-                                        const url = `https://router.project-osrm.org/route/v1/driving/${pCoords[1]},${pCoords[0]};${dCoords[1]},${dCoords[0]}?overview=false`;
-                                        const res = await fetch(url);
-                                        const data = await res.json();
-                                        if (data.routes && data.routes.length > 0) {
-                                            setRoadDistance(Math.round(data.routes[0].distance / 1000));
-                                            setRoadDuration(Math.round(data.routes[0].duration / 3600) || 1);
-                                        }
+                            const abort = createRequestAbort(12000);
+                            try {
+                                if (!pCoords) {
+                                    const res = await searchLocationSuggestions({
+                                        query: pickup.trim(),
+                                        field: 'pickup',
+                                        role: 'parceller',
+                                        limit: 1,
+                                        signal: abort.signal,
+                                        logout,
+                                    });
+                                    const first = res.ok ? res.results[0] : undefined;
+                                    const coords = first ? parseValidCoordinates(first.lat, first.lon) : null;
+                                    if (coords) {
+                                        pCoords = [coords.lat, coords.lng];
+                                        if (isMountedRef.current) setPickupCoords(pCoords);
                                     }
-                                } catch (e) {
-                                    console.error('Failed to geocode or fetch route:', e);
-                                } finally {
-                                    geocodingRef.current = false;
-                                    setGeocoding(false);
+                                }
+                                if (!dCoords) {
+                                    const res = await searchLocationSuggestions({
+                                        query: dropoff.trim(),
+                                        field: 'dropoff',
+                                        role: 'parceller',
+                                        lat: pCoords?.[0],
+                                        lng: pCoords?.[1],
+                                        limit: 1,
+                                        signal: abort.signal,
+                                        logout,
+                                    });
+                                    const first = res.ok ? res.results[0] : undefined;
+                                    const coords = first ? parseValidCoordinates(first.lat, first.lon) : null;
+                                    if (coords) {
+                                        dCoords = [coords.lat, coords.lng];
+                                        if (isMountedRef.current) setDropoffCoords(dCoords);
+                                    }
                                 }
 
-                                navigateToStep('details');
-                            } else {
-                                notify(t('common.error'), 'Please enter pickup and dropoff locations.');
+                                if (pCoords && dCoords && resolvedDistanceKm === null) {
+                                    const km = await fetchRoadMetrics(pCoords, dCoords);
+                                    if (km !== null) {
+                                        resolvedDistanceKm = km;
+                                    }
+                                }
+                            } catch (e) {
+                                console.error('Failed to geocode or fetch route:', e);
+                            } finally {
+                                abort.cleanup();
+                                geocodingRef.current = false;
+                                if (isMountedRef.current) {
+                                    setGeocoding(false);
+                                }
                             }
+
+                            if (!isMountedRef.current) return;
+                            if (resolvedDistanceKm === null || resolvedDistanceKm <= 0) {
+                                notify(
+                                    t('common.error'),
+                                    'Could not determine route distance between pickup and dropoff. Please select valid locations from suggestions or check your connection.'
+                                );
+                                return;
+                            }
+
+                            navigateToStep('details');
                         }}>
                         {geocoding ? (
                             <ActivityIndicator color="#FFF" />
@@ -1079,12 +1217,11 @@ const styles = StyleSheet.create({
         padding: 20,
     },
     backButton: {
+        alignSelf: 'flex-start',
         marginBottom: 20,
     },
-    backText: {
-        fontSize: 14,
-        fontWeight: 'bold',
-        letterSpacing: 1,
+    stepHeader: {
+        marginBottom: 4,
     },
     row: {
         flexDirection: 'row',
@@ -1155,20 +1292,18 @@ const styles = StyleSheet.create({
         elevation: 4,
     },
     fieldLabel: {
-        fontWeight: 'bold',
-        fontSize: 13,
-        letterSpacing: 1,
+        ...FORM_LABEL_TYPOGRAPHY,
     },
     input: {
-        fontSize: 16,
-        fontWeight: '500',
+        ...FORM_INPUT_TEXT_TYPOGRAPHY,
         borderRadius: 12,
         borderWidth: 1,
-        paddingHorizontal: 15,
+        paddingHorizontal: 16,
         paddingVertical: 12,
-        minHeight: 50,
+        minHeight: 52,
     },
     spacer6: { height: 6 },
+    spacer8: { height: 8 },
     spacer16: { height: 16 },
     spacer24: { height: 24 },
     spacer32: { height: 32 },
@@ -1270,16 +1405,6 @@ const styles = StyleSheet.create({
         fontSize: 18,
         fontWeight: 'bold',
         textAlign: 'right',
-    },
-    title: {
-        fontSize: 28,
-        fontWeight: 'bold',
-        marginBottom: 8,
-    },
-    routeSummary: {
-        fontSize: 16,
-        fontWeight: '500',
-        opacity: 0.8,
     },
     summaryCard: {
         padding: 16,

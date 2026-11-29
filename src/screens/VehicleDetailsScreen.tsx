@@ -17,6 +17,9 @@ import { useLanguage } from '../context/LanguageContext';
 import { notify } from '../utils/notify';
 
 import { API_BASE } from '../apiConfig';
+import { TOTAL_DRIVER_DOC_SLOTS, getDriverDocCount } from '../utils/driverDocuments';
+import BackButton from '../components/BackButton';
+import ScreenHeader from '../components/ScreenHeader';
 
 const isPdfUrl = (url: string): boolean => {
     const lower = url.toLowerCase();
@@ -56,11 +59,16 @@ const VehicleDetailsScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
 
     if (!vehicle) {
         return (
-            <View style={[styles.container, { backgroundColor: colors.background, justifyContent: 'center', alignItems: 'center' }]}>
-                <Text style={{ color: colors.textColor }}>No vehicle details found.</Text>
-                <TouchableOpacity onPress={onBack} style={{ marginTop: 20 }}>
-                    <Text style={{ color: colors.primary }}>{t('common.back')}</Text>
-                </TouchableOpacity>
+            <View style={[styles.container, { backgroundColor: colors.background }]}>
+                <ScreenHeader
+                    title={t('account.vehicleDetails')}
+                    onBack={onBack}
+                    style={styles.header}
+                />
+                <View style={styles.emptyState}>
+                    <Text style={{ color: colors.textColor, fontSize: 16 }}>No vehicle details found.</Text>
+                    <BackButton onPress={onBack} variant="pill" style={{ marginTop: 20 }} />
+                </View>
             </View>
         );
     }
@@ -74,15 +82,15 @@ const VehicleDetailsScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     ];
 
     const isCurrentPdf = currentDoc?.url ? isPdfUrl(currentDoc.url) : false;
+    const uploadedDocCount = getDriverDocCount(vehicle);
 
     return (
         <ScrollView style={[styles.container, { backgroundColor: colors.background }]}>
-            <View style={styles.header}>
-                <TouchableOpacity onPress={onBack} style={styles.backButton}>
-                    <Text style={[styles.backText, { color: colors.primary }]}>{t('common.back')}</Text>
-                </TouchableOpacity>
-                <Text style={[styles.title, { color: colors.textColor }]}>{t('account.vehicleDetails')}</Text>
-            </View>
+            <ScreenHeader
+                title={t('account.vehicleDetails')}
+                onBack={onBack}
+                style={styles.header}
+            />
 
             <View style={styles.content}>
                 <View style={[styles.infoCard, { backgroundColor: colors.cardColor, borderColor: colors.borderColor }]}>
@@ -94,24 +102,40 @@ const VehicleDetailsScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 </View>
 
                 <View style={styles.spacer24} />
-                <Text style={[styles.sectionTitle, { color: colors.textColor }]}>UPLOADED DOCUMENTS</Text>
+                <Text style={[styles.sectionTitle, { color: colors.textColor }]}>
+                    UPLOADED DOCUMENTS ({uploadedDocCount}/{TOTAL_DRIVER_DOC_SLOTS})
+                </Text>
                 <View style={styles.spacer12} />
 
-                {docs.map((doc, index) => (
-                    <TouchableOpacity
-                        key={index}
-                        style={[styles.docRow, { backgroundColor: colors.cardColor, borderColor: colors.borderColor }]}
-                        onPress={() => handleViewDocument(doc.label, doc.url)}
-                    >
-                        <View style={styles.docInfo}>
-                            <Text style={[styles.docLabel, { color: colors.textColor }]}>{doc.label}</Text>
-                            <Text style={[styles.docFilename, { color: colors.subtextColor }]} numberOfLines={1}>
-                                {doc.url ? (doc.url.includes('/') ? doc.url.split('/').pop() : doc.url) : 'Not uploaded'}
-                            </Text>
-                        </View>
-                        <Text style={[styles.viewBtn, { color: colors.primary }]}>VIEW ›</Text>
-                    </TouchableOpacity>
-                ))}
+                {docs.map((doc, index) => {
+                    const trimmedUrl = typeof doc.url === 'string' ? doc.url.trim() : '';
+                    const hasDoc = trimmedUrl.length > 0;
+                    return (
+                        <TouchableOpacity
+                            key={index}
+                            testID={`vehicle-doc-row-${doc.key}`}
+                            style={[
+                                styles.docRow,
+                                { backgroundColor: colors.cardColor, borderColor: colors.borderColor },
+                                !hasDoc && { opacity: 0.65 },
+                            ]}
+                            onPress={() => hasDoc && handleViewDocument(doc.label, trimmedUrl)}
+                            disabled={!hasDoc}
+                        >
+                            <View style={styles.docInfo}>
+                                <Text style={[styles.docLabel, { color: colors.textColor }]}>{doc.label}</Text>
+                                <Text style={[styles.docFilename, { color: colors.subtextColor }]} numberOfLines={1}>
+                                    {hasDoc ? (trimmedUrl.includes('/') ? trimmedUrl.split('/').pop() : trimmedUrl) : 'Not uploaded'}
+                                </Text>
+                            </View>
+                            {hasDoc ? (
+                                <Text style={[styles.viewBtn, { color: colors.primary }]}>VIEW ›</Text>
+                            ) : (
+                                <Text style={[styles.viewBtn, { color: colors.subtextColor, opacity: 0.8 }]}>—</Text>
+                            )}
+                        </TouchableOpacity>
+                    );
+                })}
             </View>
 
             <Modal
@@ -219,21 +243,15 @@ const styles = StyleSheet.create({
         flex: 1,
     },
     header: {
-        flexDirection: 'row',
+        paddingHorizontal: 20,
+        paddingTop: Platform.OS === 'web' ? 20 : 40,
+        paddingBottom: 8,
+    },
+    emptyState: {
+        flex: 1,
+        justifyContent: 'center',
         alignItems: 'center',
         padding: 20,
-        paddingTop: 40,
-    },
-    backButton: {
-        marginRight: 16,
-    },
-    backText: {
-        fontSize: 16,
-        fontWeight: 'bold',
-    },
-    title: {
-        fontSize: 24,
-        fontWeight: 'bold',
     },
     content: {
         padding: 20,

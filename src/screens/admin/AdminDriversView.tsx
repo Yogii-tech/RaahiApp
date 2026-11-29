@@ -7,6 +7,17 @@ import { API_BASE } from '../../apiConfig';
 import { useAuth } from '../../context/AuthContext';
 import { downloadCSV } from '../../utils/exportUtils';
 import { notify } from '../../utils/notify';
+import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../../utils/json';
+import { useAdminCache } from '../../utils/adminCache';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
+import {
+    MIN_REQUIRED_DRIVER_DOCS,
+    TOTAL_DRIVER_DOC_SLOTS,
+    DriverDocEntry,
+    getDriverDocCount,
+    getDriverDocEntries,
+    hasMinimumDriverDocs,
+} from '../../utils/driverDocuments';
 
 export interface Driver {
     id: string;
@@ -26,6 +37,7 @@ export interface Driver {
     pollutionUrl?: string;
     vehicleImageUrl?: string;
     ownershipUrl?: string;
+    documentCount?: number;
     totalRides?: number;
 }
 
@@ -54,30 +66,40 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
     const [rekycLoading, setRekycLoading] = useState(false);
     const [activeFilter, setActiveFilter] = useState<'all' | 'pending' | 'verified' | 'rejected'>(initialFilter);
 
+    useEffect(() => {
+        setActiveFilter(initialFilter);
+    }, [initialFilter]);
+
     const { fetchWithAuth } = useAuth();
     const fetchWithAuthRef = useRef(fetchWithAuth);
     fetchWithAuthRef.current = fetchWithAuth;
-    const driversAbortRef = useRef<AbortController | null>(null);
+    const { fetchCached, invalidate } = useAdminCache();
+    const fetchCachedRef = useRef(fetchCached);
+    fetchCachedRef.current = fetchCached;
+    const invalidateRef = useRef(invalidate);
+    invalidateRef.current = invalidate;
     const driversReqIdRef = useRef(0);
     const reviewsAbortRef = useRef<AbortController | null>(null);
     const reviewsReqIdRef = useRef(0);
+    const isMountedRef = useRef(true);
     const { width } = useWindowDimensions();
     const isMobile = width < 768;
 
     // Driver reviews state
     const [driverReviews, setDriverReviews] = useState<{ reviews: any[]; averageRating: number; totalReviews: number } | null>(null);
     const [reviewsLoading, setReviewsLoading] = useState(false);
+    const [reviewsError, setReviewsError] = useState<string | null>(null);
 
     const selectedDriver = modalState.type === 'inspect' ? modalState.driver : null;
     const inspectModalVisible = modalState.type === 'inspect';
+    const inspectDocCount = selectedDriver ? getDriverDocCount(selectedDriver) : 0;
+    const inspectCanApprove = selectedDriver ? hasMinimumDriverDocs(selectedDriver) : false;
+    const inspectDocEntries = selectedDriver ? getDriverDocEntries(selectedDriver) : [];
     const rekycDriver = modalState.type === 'rekyc' ? modalState.driver : null;
     const rekycModalVisible = modalState.type === 'rekyc';
     const deleteConfirmDriver = modalState.type === 'delete' ? modalState.driver : null;
 
     const loadDrivers = useCallback(async (background = false) => {
-        driversAbortRef.current?.abort();
-        const controller = new AbortController();
-        driversAbortRef.current = controller;
         const reqId = ++driversReqIdRef.current;
 
         if (background) {
@@ -87,18 +109,34 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
         }
         setError(null);
         try {
-            const res = await fetchWithAuthRef.current(`${API_BASE}/api/admin/drivers`, { signal: controller.signal });
-            if (!res.ok) throw new Error(`Server error: ${res.status}`);
-            const d = await res.json();
-            if (reqId !== driversReqIdRef.current) return;
+            const d = await fetchCachedRef.current<Driver[]>(
+                'admin:drivers',
+                async (signal) => {
+                    const res = await fetchWithAuthRef.current(`${API_BASE}/api/admin/drivers`, {
+                        signal,
+                    });
+                    if (!res.ok) {
+                        const errData = await parseJsonSafe<any>(res);
+                        throw new Error(getApiErrorMessage(errData, `Server error: ${res.status}`));
+                    }
+                    const parsed = await parseJsonSafe<Driver[]>(res);
+                    return Array.isArray(parsed) ? parsed : [];
+                },
+                {
+                    force: background,
+                    timeoutMessage: 'Request timed out while loading drivers',
+                }
+            );
+            if (!isMountedRef.current || reqId !== driversReqIdRef.current) return;
             setDrivers(Array.isArray(d) ? d : []);
         } catch (err: any) {
-            if (err?.name === 'AbortError' || reqId !== driversReqIdRef.current) return;
+            if (!isMountedRef.current || reqId !== driversReqIdRef.current) return;
+            if (err?.name === 'AbortError') return;
             console.error('Failed to load drivers:', err);
             setError(err?.message || 'Failed to load drivers');
             if (!background) setDrivers([]);
         } finally {
-            if (reqId === driversReqIdRef.current) {
+            if (isMountedRef.current && reqId === driversReqIdRef.current) {
                 setLoading(false);
                 setRefreshing(false);
             }
@@ -106,11 +144,12 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
     }, []);
 
     useEffect(() => {
+        isMountedRef.current = true;
         loadDrivers(false);
         return () => {
+            isMountedRef.current = false;
             driversReqIdRef.current += 1;
             reviewsReqIdRef.current += 1;
-            driversAbortRef.current?.abort();
             reviewsAbortRef.current?.abort();
         };
     }, [loadDrivers]);
@@ -122,13 +161,14 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
         setPreviewImageRaw(null);
         setRejectionReason('');
         setDriverReviews(null);
+        setReviewsError(null);
         setReviewsLoading(false);
         setModalState({ type: 'none' });
     };
 
     const handleInspect = (driver: Driver) => {
         reviewsAbortRef.current?.abort();
-        const controller = new AbortController();
+        const { controller, cleanup, didTimeout } = createRequestAbort(10000);
         reviewsAbortRef.current = controller;
         const reqId = ++reviewsReqIdRef.current;
 
@@ -136,21 +176,32 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
         setRejectionReason(driver.rejectionReason || '');
         setModalState({ type: 'inspect', driver });
         setDriverReviews(null);
+        setReviewsError(null);
         setReviewsLoading(true);
 
         fetchWithAuthRef.current(`${API_BASE}/api/admin/reviews/driver/${driver.id}`, { signal: controller.signal })
             .then(async (res: Response) => {
-                if (reqId !== reviewsReqIdRef.current) return;
-                if (res.ok) {
-                    const d = await res.json();
-                    if (reqId === reviewsReqIdRef.current) {
-                        setDriverReviews(d);
-                    }
+                if (!isMountedRef.current || reqId !== reviewsReqIdRef.current) return;
+                const d = await parseJsonSafe<any>(res);
+                if (!isMountedRef.current || reqId !== reviewsReqIdRef.current) return;
+                if (res.ok && d && typeof d === 'object') {
+                    setDriverReviews({
+                        reviews: Array.isArray(d.reviews) ? d.reviews : [],
+                        averageRating: typeof d.averageRating === 'number' ? d.averageRating : 0,
+                        totalReviews: typeof d.totalReviews === 'number' ? d.totalReviews : 0,
+                    });
+                } else {
+                    setReviewsError(getApiErrorMessage(d, `Could not load reviews (${res.status})`));
                 }
             })
-            .catch(() => {})
+            .catch((err: any) => {
+                if (!isMountedRef.current || reqId !== reviewsReqIdRef.current) return;
+                if (err?.name === 'AbortError' && !didTimeout()) return;
+                setReviewsError(didTimeout() ? 'Timed out loading reviews' : 'Could not load reviews');
+            })
             .finally(() => {
-                if (reqId === reviewsReqIdRef.current) {
+                cleanup();
+                if (isMountedRef.current && reqId === reviewsReqIdRef.current) {
                     setReviewsLoading(false);
                 }
             });
@@ -158,22 +209,34 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
 
     const handleVerifyAction = async (status: 'verified' | 'rejected') => {
         if (!selectedDriver || submittingAction) return;
+        if (status === 'verified' && !hasMinimumDriverDocs(selectedDriver)) {
+            const uploadedCount = getDriverDocCount(selectedDriver);
+            notify(
+                'Insufficient Documents',
+                `Driver has ${uploadedCount}/${TOTAL_DRIVER_DOC_SLOTS} uploaded documents. At least ${MIN_REQUIRED_DRIVER_DOCS} documents are required before verification.`
+            );
+            return;
+        }
         if (status === 'rejected' && !rejectionReason.trim()) {
             notify('Reason Required', 'Please enter a rejection reason (e.g. RC document photo is unclear).');
             return;
         }
 
         setSubmittingAction(true);
+        const { controller, cleanup, didTimeout } = createRequestAbort(15000);
         try {
             const res = await fetchWithAuthRef.current(`${API_BASE}/api/admin/drivers/${selectedDriver.id}/verify`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
                 body: JSON.stringify({
                     status,
                     reason: status === 'rejected' ? rejectionReason.trim() : ''
                 })
             });
 
+            const data = await parseJsonSafe<any>(res);
+            if (!isMountedRef.current) return;
             if (res.ok) {
                 notify('Success', `Driver ${selectedDriver.name} marked as ${status.toUpperCase()}`);
                 reviewsReqIdRef.current += 1;
@@ -181,16 +244,21 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
                 setPreviewImageRaw(null);
                 setRejectionReason('');
                 setDriverReviews(null);
+                setReviewsError(null);
                 setModalState({ type: 'none' });
+                invalidateRef.current(['admin:drivers', 'admin:stats']);
                 loadDrivers(true);
             } else {
-                const data = await res.json();
-                notify('Error', data.error || 'Failed to update verification status');
+                notify('Error', getApiErrorMessage(data, `Failed to update verification status (${res.status})`));
             }
-        } catch (err) {
-            notify('Error', 'Connection error while updating status');
+        } catch (err: any) {
+            if (!isMountedRef.current) return;
+            notify('Error', didTimeout() ? 'Request timed out while updating status' : 'Connection error while updating status');
         } finally {
-            setSubmittingAction(false);
+            cleanup();
+            if (isMountedRef.current) {
+                setSubmittingAction(false);
+            }
         }
     };
 
@@ -218,26 +286,34 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
 
     const executeDelete = async (driver: Driver) => {
         setDeletingDriverId(driver.id);
+        const { controller, cleanup, didTimeout } = createRequestAbort(15000);
         try {
             const res = await fetchWithAuthRef.current(`${API_BASE}/api/admin/drivers/${driver.id}`, {
                 method: 'DELETE',
+                signal: controller.signal,
             });
+            const data = await parseJsonSafe<any>(res);
+            if (!isMountedRef.current) return;
             if (res.ok) {
-                const data = await res.json();
-                notify('Deleted', data.message || `Driver ${driver.name} deleted successfully`);
+                notify('Deleted', data?.message || `Driver ${driver.name} deleted successfully`);
                 setPreviewImageRaw(null);
                 setRejectionReason('');
                 setDriverReviews(null);
+                setReviewsError(null);
                 setModalState({ type: 'none' });
+                invalidateRef.current(['admin:drivers', 'admin:stats']);
                 loadDrivers(true);
             } else {
-                const data = await res.json();
-                notify('Error', data.error || 'Failed to delete driver');
+                notify('Error', getApiErrorMessage(data, `Failed to delete driver (${res.status})`));
             }
-        } catch (err) {
-            notify('Error', 'Connection error while deleting driver');
+        } catch {
+            if (!isMountedRef.current) return;
+            notify('Error', didTimeout() ? 'Request timed out while deleting driver' : 'Connection error while deleting driver');
         } finally {
-            setDeletingDriverId(null);
+            cleanup();
+            if (isMountedRef.current) {
+                setDeletingDriverId(null);
+            }
         }
     };
 
@@ -259,30 +335,39 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
     const handleExecuteReKYC = async () => {
         if (!rekycDriver || rekycLoading) return;
         setRekycLoading(true);
+        const { controller, cleanup, didTimeout } = createRequestAbort(15000);
         try {
             const res = await fetchWithAuthRef.current(`${API_BASE}/api/admin/drivers/${rekycDriver.id}/rekyc`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
                 body: JSON.stringify({
                     reason: rekycReason.trim()
                 })
             });
 
+            const data = await parseJsonSafe<any>(res);
+            if (!isMountedRef.current) return;
             if (res.ok) {
                 notify('Notification Sent', `Re-KYC request sent to ${rekycDriver.name} (${rekycDriver.phone}). The driver will be notified to re-upload documents.`);
                 setPreviewImageRaw(null);
                 setRejectionReason('');
                 setDriverReviews(null);
+                setReviewsError(null);
                 setModalState({ type: 'none' });
+                invalidateRef.current(['admin:drivers', 'admin:stats']);
                 loadDrivers(true);
             } else {
-                const data = await res.json();
-                notify('Error', data.error || 'Failed to request Re-KYC');
+                notify('Error', getApiErrorMessage(data, `Failed to request Re-KYC (${res.status})`));
             }
-        } catch (err) {
-            notify('Error', 'Connection error while requesting Re-KYC');
+        } catch {
+            if (!isMountedRef.current) return;
+            notify('Error', didTimeout() ? 'Request timed out while requesting Re-KYC' : 'Connection error while requesting Re-KYC');
         } finally {
-            setRekycLoading(false);
+            cleanup();
+            if (isMountedRef.current) {
+                setRekycLoading(false);
+            }
         }
     };
 
@@ -291,11 +376,14 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
     const rejectedCount = drivers.filter(d => d.verificationStatus === 'rejected').length;
 
     const filteredDrivers = drivers.filter(d => {
-        const matchesSearch =
-            d.name?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            d.phone?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            d.vehicleNumber?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            d.location?.toLowerCase().includes(searchQuery.toLowerCase());
+        const matchesSearch = matchesAdminFuzzySearch(searchQuery, [
+            d.id,
+            d.name,
+            d.phone,
+            d.vehicleNumber,
+            d.location,
+            d.vehicleName,
+        ]);
 
         const status = d.verificationStatus || 'pending';
         if (activeFilter === 'pending') return matchesSearch && status === 'pending';
@@ -351,7 +439,7 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
                 <View style={{ flex: 1, minWidth: 0 }}>
                     <Text style={[styles.pageTitle, isMobile && { fontSize: 22 }]}>Driver Onboarding & Verification</Text>
                     <Text style={styles.pageSubtitle}>
-                        Drivers must pass 100% document review before receiving ride-posting privileges.
+                        Drivers must have at least {MIN_REQUIRED_DRIVER_DOCS} of {TOTAL_DRIVER_DOC_SLOTS} distinct documents uploaded before approval and ride-posting privileges.
                     </Text>
                 </View>
                 <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap' }}>
@@ -370,6 +458,10 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
                     </TouchableOpacity>
                 </View>
             </View>
+
+            {error && (
+                <Text style={{ color: '#EF4444', fontSize: 12, marginBottom: 12 }}>Refresh failed: {error}</Text>
+            )}
 
             {/* Filter Tabs */}
             <View style={[styles.filterRow, { flexWrap: 'wrap' }]}>
@@ -406,16 +498,15 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
 
                 {isMobile ? (
                     <FlatList
+                        style={{ flex: 1 }}
                         data={filteredDrivers}
                         keyExtractor={item => item.id}
+                        initialNumToRender={15}
+                        maxToRenderPerBatch={15}
+                        windowSize={7}
                         contentContainerStyle={{ paddingBottom: 20 }}
                         renderItem={({ item, index }) => {
                             const status = item.verificationStatus || 'pending';
-                            const hasDL = !!item.dlUrl;
-                            const hasRC = !!item.rcUrl;
-                            const hasPollution = !!item.pollutionUrl;
-                            const hasPhoto = !!item.vehicleImageUrl;
-                            const hasOwnership = !!item.ownershipUrl;
 
                             return (
                                 <View style={[styles.mobileDriverCard, index % 2 === 1 && styles.tableRowAlt]}>
@@ -448,13 +539,7 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
                                         </Text>
                                     </View>
 
-                                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                                        <DocBadge label="DL" isUploaded={hasDL} />
-                                        <DocBadge label="RC" isUploaded={hasRC} />
-                                        <DocBadge label="PUC" isUploaded={hasPollution} />
-                                        <DocBadge label="Photo" isUploaded={hasPhoto} />
-                                        {hasOwnership && <DocBadge label="Ownership" isUploaded={true} />}
-                                    </View>
+                                    <DriverDocBadgesList driver={item} />
 
                                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
                                         <TouchableOpacity
@@ -493,7 +578,7 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
                         }
                     />
                 ) : (
-                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ minWidth: '100%' }}>
+                    <ScrollView horizontal style={{ flex: 1 }} showsHorizontalScrollIndicator={false} contentContainerStyle={{ minWidth: '100%', flexGrow: 1 }}>
                         <View style={{ minWidth: 1250, flex: 1 }}>
                         {/* Table Header */}
                         <View style={styles.tableHeader}>
@@ -508,15 +593,14 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
 
                         {/* Table Body */}
                         <FlatList
+                            style={{ flex: 1 }}
                             data={filteredDrivers}
                             keyExtractor={item => item.id}
+                            initialNumToRender={15}
+                            maxToRenderPerBatch={15}
+                            windowSize={7}
                             renderItem={({ item, index }) => {
                                 const status = item.verificationStatus || 'pending';
-                                const hasDL = !!item.dlUrl;
-                                const hasRC = !!item.rcUrl;
-                                const hasPollution = !!item.pollutionUrl;
-                                const hasPhoto = !!item.vehicleImageUrl;
-                                const hasOwnership = !!item.ownershipUrl;
 
                                 return (
                                     <View style={[styles.tableRow, index % 2 === 1 && styles.tableRowAlt]}>
@@ -538,12 +622,8 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
                                         </View>
 
                                         {/* Documents Badges */}
-                                        <View style={{ flex: 2.5, flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                                            <DocBadge label="Driving Licence" isUploaded={hasDL} />
-                                            <DocBadge label="Vehicle RC" isUploaded={hasRC} />
-                                            <DocBadge label="Pollution Cert" isUploaded={hasPollution} />
-                                            <DocBadge label="Vehicle Photo" isUploaded={hasPhoto} />
-                                            {hasOwnership && <DocBadge label="Ownership Proof" isUploaded={true} />}
+                                        <View style={{ flex: 2.5, justifyContent: 'center' }}>
+                                            <DriverDocBadgesList driver={item} showLongLabels />
                                         </View>
 
                                         {/* Submitted Date */}
@@ -618,7 +698,13 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
                     visible={inspectModalVisible}
                     transparent={true}
                     animationType="fade"
-                    onRequestClose={closeInspectModal}
+                    onRequestClose={() => {
+                        if (previewImage) {
+                            setPreviewImageRaw(null);
+                            return;
+                        }
+                        closeInspectModal();
+                    }}
                 >
                     <View style={[styles.modalBackdrop, isMobile && { padding: 12 }]}>
                         <View style={styles.inspectModalCard}>
@@ -659,71 +745,87 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
                                 </View>
 
                                 {/* Document Cards List */}
-                                <Text style={styles.sectionHeader}>SUBMITTED KYC DOCUMENTS</Text>
+                                <View style={styles.sectionHeaderRow}>
+                                    <Text style={styles.sectionHeader}>
+                                        SUBMITTED KYC DOCUMENTS ({inspectDocCount}/{TOTAL_DRIVER_DOC_SLOTS})
+                                    </Text>
+                                    <View
+                                        testID="admin-inspect-doc-eligibility"
+                                        style={[
+                                            styles.eligibilityPill,
+                                            inspectCanApprove ? styles.eligibilityPillReady : styles.eligibilityPillBlocked,
+                                        ]}
+                                    >
+                                        <Text
+                                            style={[
+                                                styles.eligibilityPillText,
+                                                { color: inspectCanApprove ? '#22C55E' : '#F59E0B' },
+                                            ]}
+                                        >
+                                            {inspectCanApprove
+                                                ? `✓ Ready (${inspectDocCount}/${TOTAL_DRIVER_DOC_SLOTS})`
+                                                : `Needs ${MIN_REQUIRED_DRIVER_DOCS} Docs (${inspectDocCount}/${MIN_REQUIRED_DRIVER_DOCS})`}
+                                        </Text>
+                                    </View>
+                                </View>
 
-                                <DocInspectCard
-                                    title="1. Driving License (DL)"
-                                    url={getFullUrl(selectedDriver.dlUrl)}
-                                    onPreview={() => setPreviewImage(getFullUrl(selectedDriver.dlUrl))}
-                                />
-                                <DocInspectCard
-                                    title="2. RC Book (Registration Certificate)"
-                                    url={getFullUrl(selectedDriver.rcUrl)}
-                                    onPreview={() => setPreviewImage(getFullUrl(selectedDriver.rcUrl))}
-                                />
-                                <DocInspectCard
-                                    title="3. Pollution Certificate (PUC)"
-                                    url={getFullUrl(selectedDriver.pollutionUrl)}
-                                    onPreview={() => setPreviewImage(getFullUrl(selectedDriver.pollutionUrl))}
-                                />
-                                <DocInspectCard
-                                    title="4. Vehicle Photo (Number Plate Visible)"
-                                    url={getFullUrl(selectedDriver.vehicleImageUrl)}
-                                    onPreview={() => setPreviewImage(getFullUrl(selectedDriver.vehicleImageUrl))}
-                                />
-                                {selectedDriver.ownershipUrl ? (
-                                    <DocInspectCard
-                                        title="5. Ownership Proof"
-                                        url={getFullUrl(selectedDriver.ownershipUrl)}
-                                        onPreview={() => setPreviewImage(getFullUrl(selectedDriver.ownershipUrl))}
-                                    />
-                                ) : null}
+                                {inspectDocEntries.map((entry: DriverDocEntry) => {
+                                    const resolvedUrl = entry.url ? getFullUrl(entry.url) : '';
+                                    return (
+                                        <DocInspectCard
+                                            key={entry.slot.formKey}
+                                            title={entry.slot.adminTitle}
+                                            url={resolvedUrl}
+                                            canMeetMinDocs={inspectCanApprove}
+                                            onPreview={() => resolvedUrl && setPreviewImage(resolvedUrl)}
+                                        />
+                                    );
+                                })}
 
                                 {/* Passenger Reviews Section */}
                                 <Text style={[styles.sectionHeader, { marginTop: 20 }]}>PASSENGER REVIEWS</Text>
                                 {reviewsLoading ? (
                                     <ActivityIndicator color="#3B7DDD" style={{ marginVertical: 16 }} />
+                                ) : reviewsError ? (
+                                    <View style={{ backgroundColor: 'rgba(239,68,68,0.12)', borderRadius: 10, padding: 14, marginBottom: 12 }}>
+                                        <Text style={{ color: '#FCA5A5', fontSize: 13, textAlign: 'center' }}>
+                                            {reviewsError}
+                                        </Text>
+                                    </View>
                                 ) : driverReviews && driverReviews.totalReviews > 0 ? (
                                     <View style={{ backgroundColor: '#F0F4FF', borderRadius: 12, padding: 14, marginBottom: 12 }}>
                                         <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 10 }}>
                                             <Text style={{ fontSize: 28, fontWeight: '900', color: '#FFB300' }}>
-                                                {driverReviews.averageRating.toFixed(1)}
+                                                {(driverReviews.averageRating ?? 0).toFixed(1)}
                                             </Text>
                                             <Text style={{ fontSize: 24, marginLeft: 4 }}>⭐</Text>
                                             <Text style={{ marginLeft: 8, color: '#6B7280', fontSize: 13 }}>
                                                 {driverReviews.totalReviews} {driverReviews.totalReviews === 1 ? 'review' : 'reviews'}
                                             </Text>
                                         </View>
-                                        {driverReviews.reviews.map((rev: any, idx: number) => (
-                                            <View key={idx} style={{ borderTopWidth: idx > 0 ? 1 : 0, borderTopColor: '#E5E7EB', paddingTop: idx > 0 ? 10 : 0, marginTop: idx > 0 ? 10 : 0 }}>
-                                                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                                                    <Text style={{ fontWeight: '700', color: '#1F2937', fontSize: 13 }}>
-                                                        {rev.passengerName || 'Passenger'}
-                                                    </Text>
-                                                    <Text style={{ color: '#FFB300', fontSize: 13, fontWeight: '700' }}>
-                                                        {'⭐'.repeat(rev.rating)} {rev.rating}/5
+                                        {driverReviews.reviews.map((rev: any, idx: number) => {
+                                            const ratingVal = Math.max(0, Math.min(5, Math.round(Number(rev.rating) || 0)));
+                                            return (
+                                                <View key={idx} style={{ borderTopWidth: idx > 0 ? 1 : 0, borderTopColor: '#E5E7EB', paddingTop: idx > 0 ? 10 : 0, marginTop: idx > 0 ? 10 : 0 }}>
+                                                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                                                        <Text style={{ fontWeight: '700', color: '#1F2937', fontSize: 13 }}>
+                                                            {rev.passengerName || 'Passenger'}
+                                                        </Text>
+                                                        <Text style={{ color: '#FFB300', fontSize: 13, fontWeight: '700' }}>
+                                                            {'⭐'.repeat(ratingVal)} {rev.rating}/5
+                                                        </Text>
+                                                    </View>
+                                                    {rev.comment ? (
+                                                        <Text style={{ color: '#374151', fontSize: 12, marginTop: 4, lineHeight: 18 }}>
+                                                            "{rev.comment}"
+                                                        </Text>
+                                                    ) : null}
+                                                    <Text style={{ color: '#9CA3AF', fontSize: 11, marginTop: 4 }}>
+                                                        {rev.createdAt ? new Date(rev.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : ''}
                                                     </Text>
                                                 </View>
-                                                {rev.comment ? (
-                                                    <Text style={{ color: '#374151', fontSize: 12, marginTop: 4, lineHeight: 18 }}>
-                                                        "{rev.comment}"
-                                                    </Text>
-                                                ) : null}
-                                                <Text style={{ color: '#9CA3AF', fontSize: 11, marginTop: 4 }}>
-                                                    {new Date(rev.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
-                                                </Text>
-                                            </View>
-                                        ))}
+                                            );
+                                        })}
                                     </View>
                                 ) : (
                                     <View style={{ backgroundColor: '#F9FAFB', borderRadius: 10, padding: 16, alignItems: 'center', marginBottom: 12 }}>
@@ -748,6 +850,15 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
                                     />
                                 </View>
                             </ScrollView>
+
+                            {/* Minimum Document Warning Banner */}
+                            {!inspectCanApprove && (
+                                <View testID="admin-verify-min-docs-warning" style={styles.approveWarningBanner}>
+                                    <Text style={styles.approveWarningText}>
+                                        ⚠ Cannot approve verification yet ({inspectDocCount}/{TOTAL_DRIVER_DOC_SLOTS} documents uploaded). At least {MIN_REQUIRED_DRIVER_DOCS} distinct documents are required.
+                                    </Text>
+                                </View>
+                            )}
 
                             {/* Modal Action Buttons */}
                             <View style={[styles.modalFooter, isMobile && { flexWrap: 'wrap', padding: 14, gap: 8 }]}>
@@ -776,11 +887,18 @@ export default function AdminDriversView({ token, searchQuery = '', initialFilte
                                 </TouchableOpacity>
 
                                 <TouchableOpacity
-                                    style={[styles.actionBtn, styles.approveBtn, isMobile && { minWidth: '46%', paddingVertical: 10 }, submittingAction && { opacity: 0.6 }]}
+                                    testID="admin-inspect-approve-btn"
+                                    style={[
+                                        styles.actionBtn,
+                                        styles.approveBtn,
+                                        isMobile && { minWidth: '46%', paddingVertical: 10 },
+                                        !inspectCanApprove && styles.approveBtnDisabled,
+                                        submittingAction && { opacity: 0.6 },
+                                    ]}
                                     onPress={() => handleVerifyAction('verified')}
-                                    disabled={submittingAction}
+                                    disabled={submittingAction || !inspectCanApprove}
+                                    accessibilityState={{ disabled: submittingAction || !inspectCanApprove }}
                                 >
-
                                     {submittingAction ? (
                                         <ActivityIndicator color="#fff" size="small" />
                                     ) : (
@@ -977,12 +1095,69 @@ const DocBadge = ({ label, isUploaded }: { label: string; isUploaded: boolean })
     </View>
 );
 
-const DocInspectCard = ({ title, url, onPreview }: { title: string; url: string; onPreview: () => void }) => (
+const DriverDocBadgesList = ({ driver, showLongLabels = false }: { driver: Driver; showLongLabels?: boolean }) => {
+    const entries = getDriverDocEntries(driver);
+    const docCount = getDriverDocCount(driver);
+    const canVerify = hasMinimumDriverDocs(driver);
+
+    return (
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+            <View
+                testID={`driver-doc-count-${driver.id}`}
+                style={[
+                    styles.docBadge,
+                    canVerify ? styles.docCountChipReady : styles.docCountChipInsufficient,
+                ]}
+            >
+                <Text
+                    style={[
+                        styles.docBadgeText,
+                        { color: canVerify ? '#22C55E' : '#F87171' },
+                    ]}
+                >
+                    {docCount}/{TOTAL_DRIVER_DOC_SLOTS} Docs · {canVerify ? 'Ready' : `Needs ${MIN_REQUIRED_DRIVER_DOCS}`}
+                </Text>
+            </View>
+            {entries.map((entry) => {
+                const isUploaded = Boolean(entry.url);
+                if (entry.slot.formKey === 'ownership' && !isUploaded) {
+                    return null;
+                }
+                const label = showLongLabels
+                    ? ({
+                        dl: 'Driving Licence',
+                        rc: 'Vehicle RC',
+                        pollution: 'Pollution Cert',
+                        image: 'Vehicle Photo',
+                        ownership: 'Ownership Proof',
+                    }[entry.slot.formKey])
+                    : entry.slot.shortLabel;
+                return <DocBadge key={entry.slot.formKey} label={label} isUploaded={isUploaded} />;
+            })}
+        </View>
+    );
+};
+
+const DocInspectCard = ({
+    title,
+    url,
+    canMeetMinDocs = false,
+    onPreview,
+}: {
+    title: string;
+    url: string;
+    canMeetMinDocs?: boolean;
+    onPreview: () => void;
+}) => (
     <View style={styles.docInspectCard}>
         <View style={{ flex: 1, minWidth: 0, paddingRight: 8 }}>
             <Text style={styles.docInspectTitle}>{title}</Text>
             <Text style={styles.docInspectStatus}>
-                {url ? '✓ Document uploaded' : '⚠ Missing document'}
+                {url
+                    ? '✓ Document uploaded'
+                    : canMeetMinDocs
+                        ? 'Not uploaded (optional once 3+ docs provided)'
+                        : '⚠ Missing document'}
             </Text>
         </View>
         {url ? (
@@ -990,7 +1165,15 @@ const DocInspectCard = ({ title, url, onPreview }: { title: string; url: string;
                 <Text style={styles.viewDocBtnText}>View Image 👁</Text>
             </TouchableOpacity>
         ) : (
-            <Text style={{ color: '#EF4444', fontSize: 12, fontWeight: 'bold' }}>Not Provided</Text>
+            <Text
+                style={{
+                    color: canMeetMinDocs ? '#94A3B8' : '#F59E0B',
+                    fontSize: 12,
+                    fontWeight: 'bold',
+                }}
+            >
+                {canMeetMinDocs ? 'Not Uploaded' : 'Missing'}
+            </Text>
         )}
     </View>
 );
@@ -1123,6 +1306,25 @@ const styles = StyleSheet.create({
     rekycConfirmBtn: { backgroundColor: '#D97706' },
     rejectBtn: { backgroundColor: '#EF4444' },
     approveBtn: { backgroundColor: '#22C55E' },
+    approveBtnDisabled: { backgroundColor: '#334155', opacity: 0.55 },
+    docCountChipReady: { backgroundColor: 'rgba(34,197,94,0.16)', borderColor: 'rgba(34,197,94,0.45)' },
+    docCountChipInsufficient: { backgroundColor: 'rgba(239,68,68,0.14)', borderColor: 'rgba(239,68,68,0.4)' },
+    sectionHeaderRow: {
+        flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
+        flexWrap: 'wrap', gap: 8, marginBottom: 12,
+    },
+    eligibilityPill: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12, borderWidth: 1 },
+    eligibilityPillReady: { backgroundColor: 'rgba(34,197,94,0.12)', borderColor: 'rgba(34,197,94,0.35)' },
+    eligibilityPillBlocked: { backgroundColor: 'rgba(245,158,11,0.12)', borderColor: 'rgba(245,158,11,0.35)' },
+    eligibilityPillText: { fontSize: 11, fontWeight: 'bold' },
+    approveWarningBanner: {
+        backgroundColor: 'rgba(245,158,11,0.12)',
+        borderTopWidth: 1,
+        borderTopColor: 'rgba(245,158,11,0.3)',
+        paddingHorizontal: 18,
+        paddingVertical: 10,
+    },
+    approveWarningText: { color: '#FDE68A', fontSize: 12, fontWeight: '600', textAlign: 'center' },
     actionBtnText: { color: '#FFFFFF', fontWeight: 'bold', fontSize: 14 },
 
     // Re-KYC Modal

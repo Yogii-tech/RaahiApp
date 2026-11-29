@@ -17,7 +17,8 @@ import LocationSearch from './components/LocationSearch';
 import LiveTrackingPanel from './components/LiveTrackingPanel';
 import './index.css';
 import { useUserLocation } from './hooks/useUserLocation';
-import { fetchRoute, reverseGeocode, GeoResult } from './services/geocoding';
+import { fetchRoute, reverseGeocode, searchPlaces, GeoResult } from './services/geocoding';
+import { parseValidCoordinates } from '../utils/fuzzyLocation';
 import type { DriverLocation } from './services/socket';
 import styles from './ModernMapApp.module.css';
 import { useTheme } from '../context/ThemeContext';
@@ -133,15 +134,20 @@ export default function ModernMapApp({ initialParams }: { initialParams?: any })
         try { dCoords = JSON.parse(dCoords); } catch (e) { dCoords = null; }
       }
 
-      // If coordinates are missing but labels exist, try to geocode
+      // If coordinates are missing but labels exist, try to geocode via backend ES/fallback search
       if (!pCoords && cleanParam(initialParams?.pickupLabel)) {
         try {
-          const res = await fetch(
-            `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(initialParams.pickupLabel)}&format=json&limit=1`,
-            { signal: controller.signal }
-          );
-          const data = await res.json();
-          if (data && data[0]) pCoords = [parseFloat(data[0].lat), parseFloat(data[0].lon)];
+          const data = await searchPlaces(String(initialParams.pickupLabel), {
+            signal: controller.signal,
+            field: 'pickup',
+            limit: 1,
+          });
+          if (data[0]) {
+            const coords = parseValidCoordinates(data[0].lat, data[0].lon);
+            if (coords) {
+              pCoords = [coords.lat, coords.lng];
+            }
+          }
         } catch (e: any) {
           if (e?.name !== 'AbortError') console.error("Geocoding pickup failed", e);
         }
@@ -151,12 +157,17 @@ export default function ModernMapApp({ initialParams }: { initialParams?: any })
 
       if (!dCoords && cleanParam(initialParams?.dropLabel)) {
         try {
-          const res = await fetch(
-            `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(initialParams.dropLabel)}&format=json&limit=1`,
-            { signal: controller.signal }
-          );
-          const data = await res.json();
-          if (data && data[0]) dCoords = [parseFloat(data[0].lat), parseFloat(data[0].lon)];
+          const data = await searchPlaces(String(initialParams.dropLabel), {
+            signal: controller.signal,
+            field: 'dropoff',
+            limit: 1,
+          });
+          if (data[0]) {
+            const coords = parseValidCoordinates(data[0].lat, data[0].lon);
+            if (coords) {
+              dCoords = [coords.lat, coords.lng];
+            }
+          }
         } catch (e: any) {
           if (e?.name !== 'AbortError') console.error("Geocoding dropoff failed", e);
         }
@@ -164,8 +175,8 @@ export default function ModernMapApp({ initialParams }: { initialParams?: any })
 
       if (cancelled || controller.signal.aborted) return;
 
-      // Final validation: only use if they are actually arrays [lat, lng]
-      const isValid = (c: any) => Array.isArray(c) && c.length === 2 && !isNaN(c[0]) && !isNaN(c[1]);
+      // Final validation: only use if they are valid non-(0,0) coordinates [lat, lng]
+      const isValid = (c: any) => Array.isArray(c) && c.length === 2 && parseValidCoordinates(c[0], c[1]) !== null;
 
       if (isValid(pCoords) && isValid(dCoords)) {
         setPickupCoords(pCoords);
@@ -247,20 +258,28 @@ export default function ModernMapApp({ initialParams }: { initialParams?: any })
 
   // ── Handle pickup selection ──
   const handlePickupSelect = useCallback(async (r: GeoResult) => {
-    const lat = parseFloat(r.lat), lng = parseFloat(r.lon);
     setPickupLabel(r.display_name);
-    setPickupCoords([lat, lng]);
-    mapRef.current?.flyTo(lat, lng, 15);
-    await buildRoute([lat, lng], dropCoordsRef.current);
+    const coords = parseValidCoordinates(r.lat, r.lon);
+    if (!coords) {
+      setPickupCoords(null);
+      return;
+    }
+    setPickupCoords([coords.lat, coords.lng]);
+    mapRef.current?.flyTo(coords.lat, coords.lng, 15);
+    await buildRoute([coords.lat, coords.lng], dropCoordsRef.current);
   }, [buildRoute]);
 
   // ── Handle drop selection ──
   const handleDropSelect = useCallback(async (r: GeoResult) => {
-    const lat = parseFloat(r.lat), lng = parseFloat(r.lon);
     setDropLabel(r.display_name);
-    setDropCoords([lat, lng]);
-    mapRef.current?.flyTo(lat, lng, 13);
-    await buildRoute(pickupCoordsRef.current, [lat, lng]);
+    const coords = parseValidCoordinates(r.lat, r.lon);
+    if (!coords) {
+      setDropCoords(null);
+      return;
+    }
+    setDropCoords([coords.lat, coords.lng]);
+    mapRef.current?.flyTo(coords.lat, coords.lng, 13);
+    await buildRoute(pickupCoordsRef.current, [coords.lat, coords.lng]);
   }, [buildRoute]);
 
   // ── Use current location as pickup ──

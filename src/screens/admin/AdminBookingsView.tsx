@@ -7,6 +7,9 @@ import { API_BASE } from '../../apiConfig';
 import { useAuth } from '../../context/AuthContext';
 import { downloadCSV } from '../../utils/exportUtils';
 import { notify } from '../../utils/notify';
+import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../../utils/json';
+import { useAdminCache } from '../../utils/adminCache';
+import { matchesAdminFuzzySearch } from '../../utils/adminFuzzySearch';
 
 interface Booking {
     id: string;
@@ -53,17 +56,17 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
     const { fetchWithAuth } = useAuth();
     const fetchWithAuthRef = useRef(fetchWithAuth);
     fetchWithAuthRef.current = fetchWithAuth;
-    const listAbortRef = useRef<AbortController | null>(null);
+    const { fetchCached } = useAdminCache();
+    const fetchCachedRef = useRef(fetchCached);
+    fetchCachedRef.current = fetchCached;
     const listReqIdRef = useRef(0);
     const detailAbortRef = useRef<AbortController | null>(null);
     const detailReqIdRef = useRef(0);
+    const isMountedRef = useRef(true);
     const { width } = useWindowDimensions();
     const isMobile = width < 768;
 
     const loadBookings = useCallback(async (background = false) => {
-        listAbortRef.current?.abort();
-        const controller = new AbortController();
-        listAbortRef.current = controller;
         const reqId = ++listReqIdRef.current;
 
         if (background) {
@@ -73,17 +76,33 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
         }
         setError(null);
         try {
-            const res = await fetchWithAuthRef.current(`${API_BASE}/api/admin/bookings`, { signal: controller.signal });
-            if (!res.ok) throw new Error(`Server error: ${res.status}`);
-            const d = await res.json();
-            if (reqId !== listReqIdRef.current) return;
+            const d = await fetchCachedRef.current<Booking[]>(
+                'admin:bookings',
+                async (signal) => {
+                    const res = await fetchWithAuthRef.current(`${API_BASE}/api/admin/bookings`, {
+                        signal,
+                    });
+                    if (!res.ok) {
+                        const errData = await parseJsonSafe<any>(res);
+                        throw new Error(getApiErrorMessage(errData, `Server error: ${res.status}`));
+                    }
+                    const parsed = await parseJsonSafe<Booking[]>(res);
+                    return Array.isArray(parsed) ? parsed : [];
+                },
+                {
+                    force: background,
+                    timeoutMessage: 'Request timed out while loading bookings',
+                }
+            );
+            if (!isMountedRef.current || reqId !== listReqIdRef.current) return;
             setBookings(Array.isArray(d) ? d : []);
         } catch (err: any) {
-            if (err?.name === 'AbortError' || reqId !== listReqIdRef.current) return;
+            if (!isMountedRef.current || reqId !== listReqIdRef.current) return;
+            if (err?.name === 'AbortError') return;
             setError(err?.message || 'Failed to load bookings');
             if (!background) setBookings([]);
         } finally {
-            if (reqId === listReqIdRef.current) {
+            if (isMountedRef.current && reqId === listReqIdRef.current) {
                 setLoading(false);
                 setRefreshing(false);
             }
@@ -91,11 +110,12 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
     }, []);
 
     useEffect(() => {
+        isMountedRef.current = true;
         loadBookings(false);
         return () => {
+            isMountedRef.current = false;
             listReqIdRef.current += 1;
             detailReqIdRef.current += 1;
-            listAbortRef.current?.abort();
             detailAbortRef.current?.abort();
         };
     }, [loadBookings]);
@@ -109,10 +129,10 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
 
     const fetchBookingDetails = async (queryVal: string) => {
         const trimmed = queryVal.trim();
-        if (!trimmed || fetchingDetails) return;
+        if (!trimmed) return;
 
         detailAbortRef.current?.abort();
-        const controller = new AbortController();
+        const { controller, cleanup, didTimeout } = createRequestAbort(12000);
         detailAbortRef.current = controller;
         const reqId = ++detailReqIdRef.current;
 
@@ -121,26 +141,27 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
             const res = await fetchWithAuthRef.current(`${API_BASE}/api/admin/bookings/detail?bid=${encodeURIComponent(trimmed)}`, {
                 signal: controller.signal,
             });
-            const data = await res.json();
-            if (reqId !== detailReqIdRef.current) return;
-            if (res.ok) {
+            const data = await parseJsonSafe<any>(res);
+            if (!isMountedRef.current || reqId !== detailReqIdRef.current) return;
+            if (res.ok && data) {
                 setSelectedBookingDetails(data);
                 setDetailModalVisible(true);
             } else {
-                notify('Not Found', data.error || 'Booking not found with specified BID');
+                notify('Not Found', getApiErrorMessage(data, 'Booking not found with specified BID'));
             }
         } catch (err: any) {
-            if (err?.name === 'AbortError' || reqId !== detailReqIdRef.current) return;
-            notify('Error', 'Failed to fetch booking details');
+            if (!isMountedRef.current || reqId !== detailReqIdRef.current) return;
+            if (err?.name === 'AbortError' && !didTimeout()) return;
+            notify('Error', didTimeout() ? 'Request timed out while fetching booking details' : 'Failed to fetch booking details');
         } finally {
-            if (reqId === detailReqIdRef.current) {
+            cleanup();
+            if (isMountedRef.current && reqId === detailReqIdRef.current) {
                 setFetchingDetails(false);
             }
         }
     };
 
     const handleRowClick = (item: Booking) => {
-        if (fetchingDetails) return;
         const queryId = item.bookingId || item.id;
         fetchBookingDetails(queryId);
     };
@@ -191,15 +212,14 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
     };
 
     const filteredBookings = bookings.filter(b => {
-        const search = searchQuery.toLowerCase();
-        const matchesSearch = (
-            b.passengerName?.toLowerCase().includes(search) ||
-            b.passengerPhone?.toLowerCase().includes(search) ||
-            b.driverName?.toLowerCase().includes(search) ||
-            b.bookingId?.toLowerCase().includes(search) ||
-            b.id?.toLowerCase().includes(search) ||
-            b.ride?.toLowerCase().includes(search)
-        );
+        const matchesSearch = matchesAdminFuzzySearch(searchQuery, [
+            b.passengerName,
+            b.passengerPhone,
+            b.driverName,
+            b.bookingId,
+            b.id,
+            b.ride,
+        ]);
         const normalizedStatus = (b.status || 'pending').toLowerCase();
         const matchesStatus = statusFilter === 'all' || normalizedStatus === statusFilter;
         return matchesSearch && matchesStatus;
@@ -240,6 +260,10 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
                 </View>
             </View>
 
+            {error && (
+                <Text style={{ color: '#EF4444', fontSize: 12, marginBottom: 12 }}>Refresh failed: {error}</Text>
+            )}
+
             {/* Status Filter Chips */}
             <View style={styles.filterChipsRow}>
                 {BOOKING_FILTER_TABS.map(tab => {
@@ -271,9 +295,8 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
                         placeholderTextColor="#6B7280"
                         value={bidSearchInput}
                         onChangeText={setBidSearchInput}
-                        editable={!fetchingDetails}
                         onSubmitEditing={() => {
-                            if (!fetchingDetails) fetchBookingDetails(bidSearchInput);
+                            fetchBookingDetails(bidSearchInput);
                         }}
                     />
                     <TouchableOpacity
@@ -294,8 +317,12 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
             <View style={styles.tableCard}>
                 {isMobile ? (
                     <FlatList
+                        style={{ flex: 1 }}
                         data={filteredBookings}
                         keyExtractor={item => item.id}
+                        initialNumToRender={15}
+                        maxToRenderPerBatch={15}
+                        windowSize={7}
                         contentContainerStyle={{ paddingBottom: 20 }}
                         renderItem={({ item }) => {
                             const statusUpper = (item.status || 'PENDING').toUpperCase();
@@ -335,13 +362,17 @@ export default function AdminBookingsView({ token, searchQuery = '' }: { token: 
                         }
                     />
                 ) : (
-                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ minWidth: '100%' }}>
+                    <ScrollView horizontal style={{ flex: 1 }} showsHorizontalScrollIndicator={false} contentContainerStyle={{ minWidth: '100%', flexGrow: 1 }}>
                         <View style={{ minWidth: 900, flex: 1 }}>
                             {renderHeader()}
                             <FlatList
+                                style={{ flex: 1 }}
                                 data={filteredBookings}
                                 keyExtractor={item => item.id}
                                 renderItem={renderRow}
+                                initialNumToRender={15}
+                                maxToRenderPerBatch={15}
+                                windowSize={7}
                                 ListEmptyComponent={
                                     <Text style={{ color: '#6B7280', textAlign: 'center', padding: 40 }}>No confirmed or pending bookings found.</Text>
                                 }

@@ -15,9 +15,13 @@ import { useAuth } from '../context/AuthContext';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '../context/ThemeContext';
 import { useLanguage } from '../context/LanguageContext';
-import { apiRequest } from '../utils/api';
+import { apiRequest, getAuthSessionGeneration } from '../utils/api';
+import { parseJsonSafe, getApiErrorMessage } from '../utils/json';
 import { pickAndUploadDocument, notify } from '../utils/documentUpload';
+import { DriverKycDocsCard } from '../components/DriverKycDocsCard';
+import { validateMinimumDriverDocs } from '../utils/driverDocuments';
 import { useBrowserBack } from '../utils/browserHistory';
+import ScreenHeader from '../components/ScreenHeader';
 
 interface ResubmitDocsViewProps {
     onClose: () => void;
@@ -32,6 +36,7 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
     const [loading, setLoading] = useState(false);
     const [showDocSubmittedModal, setShowDocSubmittedModal] = useState(false);
     const isMountedRef = useRef(true);
+    const submittingRef = useRef(false);
     const userRef = useRef(user);
     userRef.current = user;
 
@@ -59,6 +64,7 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
 
     const handleFileUpload = (type: keyof typeof vehicleDocs) => {
         if (loading) return;
+        const startGeneration = getAuthSessionGeneration();
         if (Platform.OS === 'web' || typeof document !== 'undefined') {
             pickAndUploadDocument(
                 token,
@@ -66,14 +72,25 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
                 () => { if (isMountedRef.current) setLoading(false); },
                 {
                     refreshToken,
-                    onTokenRefreshed: async (newToken: string) => {
-                        // Keep context + storage in sync so later requests don't reuse the stale token
-                        const latestRefresh = (await AsyncStorage.getItem('auth_refresh_token')) || refreshToken;
-                        await setAuth(newToken, latestRefresh, userRef.current);
+                    onTokenRefreshed: async (newToken: string, newRefreshToken?: string | null) => {
+                        if (getAuthSessionGeneration() !== startGeneration) return;
+                        const latestStoredToken = await AsyncStorage.getItem('auth_token').catch(() => null);
+                        const latestUser = userRef.current;
+                        if (!latestStoredToken || !latestUser || getAuthSessionGeneration() !== startGeneration) return;
+                        const latestRefresh =
+                            newRefreshToken ??
+                            (await AsyncStorage.getItem('auth_refresh_token').catch(() => null)) ??
+                            refreshToken;
+                        await setAuth(newToken, latestRefresh, latestUser);
+                    },
+                    onAuthFailure: () => {
+                        if (getAuthSessionGeneration() === startGeneration) {
+                            logout();
+                        }
                     },
                 },
             ).then(url => {
-                if (url && isMountedRef.current) {
+                if (url && isMountedRef.current && getAuthSessionGeneration() === startGeneration) {
                     setVehicleDocs(prev => ({ ...prev, [type]: url }));
                 }
             }).catch(() => {
@@ -91,14 +108,14 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
                             const trimmed = url ? url.trim() : '';
                             const finalUrl = /^https?:\/\//i.test(trimmed)
                                 ? trimmed
-                                : 'https://via.placeholder.com/600x400.png?text=Document+Uploaded';
+                                : `https://via.placeholder.com/600x400.png?text=${encodeURIComponent(type)}`;
                             setVehicleDocs(prev => ({ ...prev, [type]: finalUrl }));
                         }
 
                     }
                 ],
                 'plain-text',
-                'https://via.placeholder.com/600x400.png?text=Document+Uploaded'
+                `https://via.placeholder.com/600x400.png?text=${encodeURIComponent(type)}`
             );
         } else {
             notify(t('common.error'), 'Document upload is currently supported on web browsers.');
@@ -106,7 +123,7 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
     };
 
     const handleCompleteRegistration = async () => {
-        if (loading) return;
+        if (loading || submittingRef.current) return;
         if (!vehicleDocs.name || !vehicleDocs.type || !vehicleDocs.seats || !vehicleDocs.number) {
             notify(t('common.error'), 'Please fill in all vehicle details (Name, Type, Seats, Number).');
             return;
@@ -116,12 +133,15 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
             notify(t('common.error'), 'Please enter a valid number of seats (at least 1).');
             return;
         }
-        if (!vehicleDocs.dl || !vehicleDocs.rc || !vehicleDocs.pollution || !vehicleDocs.image) {
-            notify(t('common.error'), t('login.uploadError'));
+        const docValidationError = validateMinimumDriverDocs(vehicleDocs);
+        if (docValidationError) {
+            notify(t('common.error'), docValidationError);
             return;
         }
 
+        submittingRef.current = true;
         setLoading(true);
+        const startGeneration = getAuthSessionGeneration();
         try {
             const activeUser = userRef.current;
             const body: any = {
@@ -132,11 +152,11 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
                     vehicle_type: vehicleDocs.type,
                     seats: parsedSeats,
                     vehicle_number: vehicleDocs.number,
-                    dl_url: vehicleDocs.dl,
-                    rc_url: vehicleDocs.rc,
-                    pollution_url: vehicleDocs.pollution,
-                    vehicle_image_url: vehicleDocs.image,
-                    ownership_url: vehicleDocs.ownership,
+                    dl_url: vehicleDocs.dl.trim(),
+                    rc_url: vehicleDocs.rc.trim(),
+                    pollution_url: vehicleDocs.pollution.trim(),
+                    vehicle_image_url: vehicleDocs.image.trim(),
+                    ownership_url: vehicleDocs.ownership.trim(),
                     seating_layout: vehicleDocs.layout
                 }
             };
@@ -146,26 +166,39 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
                 body: JSON.stringify(body),
             }, logout);
 
+            if (getAuthSessionGeneration() !== startGeneration) {
+                return;
+            }
+
             if (response.ok) {
+                const latestToken = await AsyncStorage.getItem('auth_token').catch(() => null);
+                const latestUser = userRef.current;
+                if (!latestToken || !latestUser || getAuthSessionGeneration() !== startGeneration) {
+                    return;
+                }
                 const updatedUser = {
-                    ...userRef.current,
+                    ...latestUser,
                     vehicle: body.vehicle,
                     verification_status: 'pending',
                     rejection_reason: '',
                 };
-                // apiRequest may have silently refreshed the token in storage; don't overwrite it with a stale one
-                const latestToken = (await AsyncStorage.getItem('auth_token')) || token;
-                const latestRefresh = (await AsyncStorage.getItem('auth_refresh_token')) || refreshToken;
+                const latestRefresh = (await AsyncStorage.getItem('auth_refresh_token').catch(() => null)) ?? refreshToken;
                 await setAuth(latestToken, latestRefresh, updatedUser as any);
                 if (isMountedRef.current) {
                     setShowDocSubmittedModal(true);
                 }
             } else {
-                notify(t('common.error'), t('login.failProfile'));
+                const errData = await parseJsonSafe(response);
+                if (isMountedRef.current) {
+                    notify(t('common.error'), getApiErrorMessage(errData, t('login.failProfile'), response));
+                }
             }
         } catch {
-            notify(t('common.error'), t('login.connectionError'));
+            if (isMountedRef.current && getAuthSessionGeneration() === startGeneration) {
+                notify(t('common.error'), t('login.connectionError'));
+            }
         } finally {
+            submittingRef.current = false;
             if (isMountedRef.current) {
                 setLoading(false);
             }
@@ -272,16 +305,15 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
                 showsVerticalScrollIndicator={false}>
 
                 {/* Header */}
-                <View style={[kycStyles.pageHeader, { backgroundColor: colors.primary }]}>
-                    <TouchableOpacity onPress={onClose} style={kycStyles.backBtn}>
-                        <Text style={{ color: '#fff', fontSize: 22, lineHeight: 26 }}>←</Text>
-                    </TouchableOpacity>
-                    <View style={{ flex: 1, alignItems: 'center' }}>
-                        <Text style={kycStyles.pageHeaderTitle}>Resubmit Driver KYC</Text>
-                        <Text style={kycStyles.pageHeaderSub}>Vehicle & Document Verification</Text>
-                    </View>
-                    <View style={{ width: 40 }} />
-                </View>
+                <ScreenHeader
+                    title="Resubmit Driver KYC"
+                    subtitle="Vehicle & Document Verification"
+                    onBack={onClose}
+                    backIconName="arrow-back"
+                    tone="primary"
+                    align="center"
+                    style={kycStyles.pageHeader}
+                />
 
                 <View style={{ paddingHorizontal: 20, paddingTop: 24 }}>
 
@@ -383,67 +415,15 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
                     </View>
 
                     {/* Section 3: Documents */}
-                    <View style={[kycStyles.card, { backgroundColor: isDark ? '#1E293B' : '#FFFFFF' }]}>
-                        <View style={kycStyles.cardHeader}>
-                            <Text style={kycStyles.cardIcon}>📋</Text>
-                            <Text style={[kycStyles.cardTitle, { color: colors.textColor }]}>Required Documents</Text>
-                        </View>
-                        <Text style={{ color: isDark ? '#64748B' : '#94A3B8', fontSize: 12, marginBottom: 16 }}>
-                            Please upload the correct documents. All documents must be clear and legible. Accepted: JPG, PNG, PDF
-                        </Text>
-
-                        {[
-                            { key: 'dl', icon: '🪪', label: 'Driving License', sub: 'Front and back of your DL', required: true },
-                            { key: 'rc', icon: '📄', label: 'RC Book', sub: 'Vehicle Registration Certificate', required: true },
-                            { key: 'pollution', icon: '🌿', label: 'Pollution Certificate', sub: 'Valid PUC Certificate', required: true },
-                            { key: 'image', icon: '📷', label: 'Vehicle Photo', sub: 'Number plate must be clearly visible', required: true },
-                            { key: 'ownership', icon: '📝', label: 'Ownership Proof', sub: 'Any document establishing owner-vehicle relation', required: false },
-                        ].map(doc => {
-                            const isUploaded = !!(vehicleDocs as any)[doc.key];
-                            return (
-                                <TouchableOpacity
-                                    key={doc.key}
-                                    style={[
-                                        kycStyles.docRow,
-                                        {
-                                            backgroundColor: isUploaded
-                                                ? (isDark ? 'rgba(34,197,94,0.1)' : '#F0FDF4')
-                                                : (isDark ? '#0F172A' : '#F8FAFC'),
-                                            borderColor: isUploaded
-                                                ? '#22C55E'
-                                                : (isDark ? '#334155' : '#E2E8F0'),
-                                        },
-                                        loading && { opacity: 0.6 },
-                                    ]}
-                                    onPress={() => handleFileUpload(doc.key as any)}
-                                    disabled={loading}
-                                    activeOpacity={0.7}
-                                >
-                                    <View style={[kycStyles.docIconBox, { backgroundColor: isUploaded ? '#22C55E' : colors.primary + '20' }]}>
-                                        <Text style={{ fontSize: 20 }}>{isUploaded ? '✅' : doc.icon}</Text>
-                                    </View>
-                                    <View style={{ flex: 1 }}>
-                                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                                            <Text style={[kycStyles.docLabel, { color: colors.textColor }]}>{doc.label}</Text>
-                                            {doc.required && !isUploaded && (
-                                                <View style={kycStyles.reqBadge}><Text style={{ color: '#EF4444', fontSize: 9, fontWeight: '700' }}>REQUIRED</Text></View>
-                                            )}
-                                        </View>
-                                        <Text style={[kycStyles.docSub, { color: isDark ? '#64748B' : '#94A3B8' }]}>
-                                            {isUploaded ? '✓ Uploaded successfully' : doc.sub}
-                                        </Text>
-                                    </View>
-                                    <View style={[kycStyles.uploadChip, {
-                                        backgroundColor: isUploaded ? '#22C55E' : colors.primary,
-                                    }]}>
-                                        <Text style={{ color: '#fff', fontSize: 11, fontWeight: '700' }}>
-                                            {isUploaded ? 'Change' : 'Upload'}
-                                        </Text>
-                                    </View>
-                                </TouchableOpacity>
-                            );
-                        })}
-                    </View>
+                    <DriverKycDocsCard
+                        vehicleDocs={vehicleDocs}
+                        onUpload={handleFileUpload}
+                        loading={loading}
+                        isDark={isDark}
+                        primaryColor={colors.primary}
+                        textColor={colors.textColor}
+                        introText="Please upload clear documents for verification."
+                    />
 
                     {/* Submit */}
                     <TouchableOpacity
@@ -472,27 +452,9 @@ const ResubmitDocsView: React.FC<ResubmitDocsViewProps> = ({ onClose, disableBro
 
 const kycStyles = StyleSheet.create({
     pageHeader: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        paddingTop: Platform.OS === 'web' ? 20 : 52,
-        paddingBottom: 20,
+        paddingTop: Platform.OS === 'web' ? 18 : 50,
+        paddingBottom: 18,
         paddingHorizontal: 20,
-    },
-    backBtn: {
-        width: 40,
-        height: 40,
-        alignItems: 'center',
-        justifyContent: 'center',
-    },
-    pageHeaderTitle: {
-        color: '#FFFFFF',
-        fontSize: 18,
-        fontWeight: '700',
-    },
-    pageHeaderSub: {
-        color: 'rgba(255,255,255,0.75)',
-        fontSize: 12,
-        marginTop: 2,
     },
     card: {
         borderRadius: 16,
