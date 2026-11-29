@@ -265,13 +265,32 @@ const TripsScreen: React.FC<TripsScreenProps> = ({ isParcelMode, isParcelHistory
             }, logout);
 
             if (response.ok) {
+                const data = await response.json().catch(() => ({}));
+                if (Array.isArray(data?.manualBlockedSeats)) {
+                    const nextManualBlocked: number[] = data.manualBlockedSeats;
+                    setBookings(prev => prev.map((ride: any) => {
+                        if (ride.id !== rideId) return ride;
+                        const prevManual = Array.isArray(ride.manualBlockedSeats) ? ride.manualBlockedSeats : [];
+                        const prevTaken = Array.isArray(ride.takenSeats) ? ride.takenSeats : [];
+                        const bookedOnly = prevTaken.filter((s: number) => !prevManual.includes(s));
+                        const nextTaken = Array.isArray(data?.takenSeats)
+                            ? data.takenSeats
+                            : Array.from(new Set([...bookedOnly, ...nextManualBlocked]));
+                        return {
+                            ...ride,
+                            manualBlockedSeats: nextManualBlocked,
+                            takenSeats: nextTaken,
+                        };
+                    }));
+                }
                 fetchData(); // Refresh to show new state
             } else {
                 const data = await response.json().catch(() => ({}));
-                notify(t('common.error'), data.error || 'Failed to toggle seat');
+                notify(t('common.error') || 'Error', data.error || 'Failed to update seat block');
             }
         } catch (err) {
             console.error('Toggle block error:', err);
+            notify(t('common.error') || 'Error', 'Failed to update seat block');
         } finally {
             togglingSeatRef.current.delete(key);
         }
@@ -545,6 +564,7 @@ const TripsScreen: React.FC<TripsScreenProps> = ({ isParcelMode, isParcelHistory
                     <View style={{ marginTop: 20 }}>
                         <JeepLayout
                             interactive={!isTerminal && item.status === 'available'}
+                            isDriverMode={!isTerminal && item.status === 'available'}
                             onSeatDoublePress={(seatIdx) => {
                                 if (!isTerminal && item.status === 'available') {
                                     handleToggleBlockSeat(item.id, seatIdx);
@@ -565,7 +585,7 @@ const TripsScreen: React.FC<TripsScreenProps> = ({ isParcelMode, isParcelHistory
                         {/* Tip for Driver */}
                         {!isTerminal && item.status === 'available' && (
                             <Text style={{ color: colors.subtextColor, fontSize: 10, textAlign: 'center', marginTop: 10, fontStyle: 'italic' }}>
-                                Tip: Double tap a free seat to block it for offline passengers
+                                Tip: Double tap a free seat to block it, or double tap a blocked seat to unblock it
                             </Text>
                         )}
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, Platform } from 'react-native';
 import { useTheme } from '../context/ThemeContext';
 import { useLanguage } from '../context/LanguageContext';
 import Icon from 'react-native-vector-icons/Ionicons';
@@ -12,6 +12,7 @@ interface JeepLayoutProps {
     onSeatPress?: (index: number) => void;
     onSeatDoublePress?: (index: number) => void;
     interactive?: boolean;
+    isDriverMode?: boolean;
     numSeatsRequested?: number;
     totalSeats?: number;
     layoutType?: string;
@@ -31,6 +32,7 @@ const JeepLayout: React.FC<JeepLayoutProps> = ({
     onSeatPress,
     onSeatDoublePress,
     interactive = true,
+    isDriverMode,
     numSeatsRequested = 1,
     totalSeats = 9,
     layoutType: propLayoutType,
@@ -52,7 +54,10 @@ const JeepLayout: React.FC<JeepLayoutProps> = ({
         return 'suv';
     }, [propLayoutType, totalSeats]);
 
+    const isDriverBlockMode = interactive && (isDriverMode ?? (!onSeatPress && !!onSeatDoublePress));
+
     const getSeatColor = (index: number) => {
+        if (manualBlockedSeats.includes(index)) return '#FF7043'; // MANUALLY BLOCKED — warm orange-red
         if (takenSeats.includes(index)) return '#FF5252';   // TAKEN — red
         if (pendingSeats.includes(index)) return '#F59E0B'; // PENDING — yellow
         if (completedSeats.includes(index)) return '#9E9E9E'; // COMPLETED — grey
@@ -87,7 +92,7 @@ const JeepLayout: React.FC<JeepLayoutProps> = ({
                 return;
             }
             const now = Date.now();
-            if (lastPress.current[index] && (now - lastPress.current[index] < 400)) {
+            if (lastPress.current[index] && (now - lastPress.current[index] < 450)) {
                 // Double tap detected — cancel pending single-tap callback if any
                 if (singleTapTimers.current[index]) {
                     clearTimeout(singleTapTimers.current[index]);
@@ -110,17 +115,26 @@ const JeepLayout: React.FC<JeepLayoutProps> = ({
         return (
             <TouchableOpacity
                 key={`seat-${index}`}
+                testID={`seat-${index}`}
                 style={[
                     styles.seatBox,
                     {
                         backgroundColor: getSeatColor(index),
                         borderColor: colors.borderColor,
                     },
+                    Platform.OS === 'web'
+                        ? ({
+                            touchAction: 'manipulation',
+                            userSelect: 'none',
+                            WebkitTapHighlightColor: 'transparent',
+                            cursor: interactive ? 'pointer' : 'default',
+                        } as any)
+                        : null,
                 ]}
                 onPress={onPress}
                 disabled={!interactive}>
                 <Text style={styles.seatIcon}>
-                    {takenSeats.includes(index) ? '🚫' : '👤'}
+                    {manualBlockedSeats.includes(index) ? '🔒' : (takenSeats.includes(index) ? '🚫' : '👤')}
                 </Text>
             </TouchableOpacity>
         );
@@ -142,12 +156,14 @@ const JeepLayout: React.FC<JeepLayoutProps> = ({
 
         if (layoutType === 'sedan') {
             // Row 0: Seat 1 | Driver
-            rows.push(
-                <View key="row0" style={styles.seatRow}>
-                    {renderSeat(1)}
-                    {renderDriver()}
-                </View>
-            );
+            if (totalSeats >= 1) {
+                rows.push(
+                    <View key="row0" style={styles.seatRow}>
+                        {renderSeat(1)}
+                        {renderDriver()}
+                    </View>
+                );
+            }
             currentSeat = 2;
             // Row 1: Seat 2 | Seat 3 | Seat 4
             const row1 = [];
@@ -290,17 +306,21 @@ const JeepLayout: React.FC<JeepLayoutProps> = ({
                         </View>
                         {interactive && (
                             <Text style={[styles.layoutStatus, { color: colors.primary }]}>
-                                {selectedSeats.length} {t('jeep.selected').toUpperCase()}
+                                {isDriverBlockMode
+                                    ? `${manualBlockedSeats.length} ${t('jeep.blocked').toUpperCase()}`
+                                    : `${selectedSeats.length} ${t('jeep.selected').toUpperCase()}`}
                             </Text>
                         )}
                     </View>
                     <Text style={[styles.layoutSubtitle, { color: colors.subtextColor }]}>
-                        {interactive ? t('jeep.tapToReserve') : t('jeep.status')}
+                        {interactive
+                            ? (isDriverBlockMode ? t('jeep.doubleTapToBlock') : t('jeep.tapToReserve'))
+                            : t('jeep.status')}
                     </Text>
                 </>
             )}
 
-            <View style={styles.seatContainer}>
+            <View style={[styles.seatContainer, Platform.OS === 'web' ? ({ touchAction: 'manipulation' } as any) : null]}>
                 {renderRows()}
             </View>
 
@@ -319,10 +339,16 @@ const JeepLayout: React.FC<JeepLayoutProps> = ({
                         <View style={[styles.dot, { backgroundColor: colors.borderColor }]} />
                         <Text style={[styles.legendText, { color: colors.subtextColor }]}>{t('jeep.free')}</Text>
                     </View>
-                    {interactive && (
+                    {interactive && !isDriverBlockMode && (
                         <View style={styles.legendItem}>
                             <View style={[styles.dot, { backgroundColor: colors.primary }]} />
                             <Text style={[styles.legendText, { color: colors.subtextColor }]}>{t('jeep.pick')}</Text>
+                        </View>
+                    )}
+                    {manualBlockedSeats.length > 0 && (
+                        <View style={styles.legendItem}>
+                            <View style={[styles.dot, { backgroundColor: '#FF7043' }]} />
+                            <Text style={[styles.legendText, { color: colors.subtextColor }]}>{t('jeep.blocked')}</Text>
                         </View>
                     )}
                     {pendingSeats.length > 0 && (
@@ -404,6 +430,7 @@ const styles = StyleSheet.create({
     legendRow: {
         flexDirection: 'row',
         justifyContent: 'center',
+        flexWrap: 'wrap',
         gap: 15,
     },
     legendItem: {
