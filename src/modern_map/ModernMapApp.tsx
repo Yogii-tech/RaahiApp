@@ -14,7 +14,6 @@
 import { useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import MapView, { MapViewHandle } from './components/MapView';
 import LocationSearch from './components/LocationSearch';
-import LiveTrackingPanel from './components/LiveTrackingPanel';
 import './index.css';
 import { useUserLocation } from './hooks/useUserLocation';
 import { fetchRoute, reverseGeocode, searchPlaces, GeoResult } from './services/geocoding';
@@ -355,17 +354,6 @@ export default function ModernMapApp({ initialParams }: { initialParams?: any })
             placeholder="To: Destination"
             value={dropLabel}
             onSelect={handleDropSelect}
-          />
-        </div>
-
-        <div className={styles.section}>
-          <p className={styles.sectionLabel}>Live Tracking Status</p>
-          <LiveTrackingPanel
-            orderId={initialParams?.orderId || DEMO_ORDER_ID}
-            role={role}
-            distance={routeDist}
-            duration={routeEta}
-            onDriverMoved={handleDriverMoved}
           />
         </div>
       </div>

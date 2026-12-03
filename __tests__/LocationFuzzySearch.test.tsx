@@ -108,7 +108,6 @@ jest.mock('../src/modern_map/components/MapView', () => {
     const ReactLocal = require('react');
     return ReactLocal.forwardRef(() => null);
 });
-jest.mock('../src/modern_map/components/LiveTrackingPanel', () => () => null);
 jest.mock('../src/modern_map/hooks/useUserLocation', () => ({
     useUserLocation: () => ({
         location: { lat: 30.3165, lng: 78.0322, accuracy: 10, heading: 0 },
