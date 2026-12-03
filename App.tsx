@@ -647,7 +647,11 @@ export function MainTabs() {
           <ChatScreen
             bookingId={activeChat.id}
             recipientName={isDriver ? activeChat.passengerName || "Passenger" : activeChat.ride?.driverName || "Driver"}
-            recipientPhone={activeChat.type === 'parcel' ? activeChat.contactNumber : (isDriver ? activeChat.passengerPhone : activeChat.driverPhone)}
+            recipientPhone={
+              activeChat.type === 'parcel'
+                ? (isDriver ? (activeChat.contactNumber || activeChat.passengerPhone) : activeChat.driverPhone)
+                : (isDriver ? activeChat.passengerPhone : activeChat.driverPhone)
+            }
             pickup={activeChat.ride?.pickup}
             dropoff={activeChat.ride?.dropoff}
             pickupLat={activeChat.ride?.pickupLat}

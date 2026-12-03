@@ -696,7 +696,10 @@ const RequestsOverlay: React.FC<RequestsOverlayProps> = ({ onClose, onOpenChat }
                                     }]}
                                     onPress={() => {
                                         if (notif.type === 'chat' && notif.relatedId) {
-                                            onOpenChat({ id: notif.relatedId });
+                                            const matchedBooking =
+                                                bookings.find((b: any) => b.id === notif.relatedId) ||
+                                                { id: notif.relatedId };
+                                            onOpenChat(matchedBooking);
                                         } else if (isRideCompleted && !isDriver) {
                                             handleRideCompletedNotifTap(notif);
                                         } else {

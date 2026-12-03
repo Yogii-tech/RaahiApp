@@ -12,13 +12,14 @@ import {
     ActivityIndicator,
     Linking,
     BackHandler,
+    Modal,
 } from 'react-native';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { apiRequest } from '../utils/api';
 import { parseJsonSafe, getApiErrorMessage, createRequestAbort } from '../utils/json';
-import { notify, confirmAction } from '../utils/notify';
+import { notify } from '../utils/notify';
 import { useVisibilityPolling } from '../utils/polling';
 import { useRoute, useNavigation } from '@react-navigation/native';
 import BackButton from '../components/BackButton';
@@ -50,11 +51,11 @@ interface Message {
 
 interface ChatScreenProps {
     bookingId: string;
-    recipientName: string;
+    recipientName?: string;
     recipientPhone?: string;
-    pickup: string;
-    dropoff: string;
-    departureTime: string;
+    pickup?: string;
+    dropoff?: string;
+    departureTime?: string;
     pickupLat?: number;
     pickupLng?: number;
     dropoffLat?: number;
@@ -87,11 +88,21 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [isSending, setIsSending] = useState(false);
+    const [resolvedRecipientName, setResolvedRecipientName] = useState(recipientName || '');
+    const [resolvedRecipientPhone, setResolvedRecipientPhone] = useState(recipientPhone || '');
+    const [resolvedPickup, setResolvedPickup] = useState(pickup || '');
+    const [resolvedDropoff, setResolvedDropoff] = useState(dropoff || '');
+    const [resolvedDepartureTime, setResolvedDepartureTime] = useState(departureTime || '');
+    const [contactLoading, setContactLoading] = useState(false);
+    const [callModalVisible, setCallModalVisible] = useState(false);
+    const [copiedPhone, setCopiedPhone] = useState(false);
     const flatListRef = useRef<FlatList>(null);
     const lastMarkedReadRef = useRef<string>('');
     const sendingRef = useRef(false);
     const fetchSeqRef = useRef(0);
     const abortRef = useRef<AbortController | null>(null);
+    const contactAbortRef = useRef<AbortController | null>(null);
+    const contactSeqRef = useRef(0);
     const isMountedRef = useRef(true);
     const lastSignatureRef = useRef<string>('');
     const unchangedPollsRef = useRef(0);
@@ -103,8 +114,139 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
         return () => {
             isMountedRef.current = false;
             abortRef.current?.abort();
+            contactAbortRef.current?.abort();
         };
     }, []);
+
+    useEffect(() => {
+        setResolvedRecipientName(recipientName || '');
+        setResolvedRecipientPhone(recipientPhone || '');
+        setResolvedPickup(pickup || '');
+        setResolvedDropoff(dropoff || '');
+        setResolvedDepartureTime(departureTime || '');
+        setCallModalVisible(false);
+        setCopiedPhone(false);
+    }, [bookingId, recipientName, recipientPhone, pickup, dropoff, departureTime]);
+
+    useEffect(() => {
+        contactAbortRef.current?.abort();
+        const hasPropPhone = Boolean((recipientPhone || '').replace(/[^0-9+]/g, ''));
+        if (!bookingId || hasPropPhone) {
+            setContactLoading(false);
+            return;
+        }
+
+        const abort = createRequestAbort(10000);
+        contactAbortRef.current = abort.controller;
+        const seq = ++contactSeqRef.current;
+        setContactLoading(true);
+
+        const applyResolvedContact = (data: {
+            recipientName?: string;
+            recipientPhone?: string;
+            pickup?: string;
+            dropoff?: string;
+            departureTime?: string;
+        }) => {
+            if (!isMountedRef.current || seq !== contactSeqRef.current || abort.signal.aborted) return;
+            if (data.recipientPhone) {
+                setResolvedRecipientPhone(data.recipientPhone);
+            }
+            if (data.recipientName) {
+                setResolvedRecipientName(prev =>
+                    !prev || prev === 'Passenger' || prev === 'Driver' ? data.recipientName! : prev
+                );
+            }
+            if (data.pickup) {
+                setResolvedPickup(prev => prev || data.pickup!);
+            }
+            if (data.dropoff) {
+                setResolvedDropoff(prev => prev || data.dropoff!);
+            }
+            if (data.departureTime) {
+                setResolvedDepartureTime(prev => prev || data.departureTime!);
+            }
+        };
+
+        const resolveContact = async () => {
+            try {
+                const res = await apiRequest(
+                    `/api/chat/${bookingId}/contact`,
+                    { method: 'GET', signal: abort.signal },
+                    logout
+                );
+                if (!isMountedRef.current || seq !== contactSeqRef.current || abort.signal.aborted) return;
+
+                if (res.ok) {
+                    const data = await parseJsonSafe(res);
+                    if (data && typeof data === 'object') {
+                        applyResolvedContact({
+                            recipientName: data.recipientName,
+                            recipientPhone: data.recipientPhone,
+                            pickup: data.pickup,
+                            dropoff: data.dropoff,
+                            departureTime: data.departureTime,
+                        });
+                    }
+                    return;
+                }
+
+                if (res.status === 404) {
+                    const isDriverUser = user?.role === 'driver';
+                    const endpoints = isDriverUser
+                        ? ['/api/rides/requests', '/api/rides/bookings']
+                        : ['/api/rides/bookings', '/api/rides/requests'];
+
+                    for (const endpoint of endpoints) {
+                        const fallbackRes = await apiRequest(
+                            endpoint,
+                            { method: 'GET', signal: abort.signal },
+                            logout
+                        );
+                        if (!isMountedRef.current || seq !== contactSeqRef.current || abort.signal.aborted) return;
+                        if (!fallbackRes.ok) continue;
+                        const list = await parseJsonSafe(fallbackRes);
+                        if (!Array.isArray(list)) continue;
+                        const match = list.find((b: any) => b?.id === bookingId || b?._id === bookingId);
+                        if (match) {
+                            const isRequestsEndpoint = endpoint === '/api/rides/requests';
+                            const phone = isRequestsEndpoint
+                                ? (match.type === 'parcel'
+                                    ? (match.contactNumber || match.passengerPhone)
+                                    : (match.passengerPhone || match.contactNumber))
+                                : (match.driverPhone || match.ride?.driverPhone);
+                            const name = isRequestsEndpoint
+                                ? (match.passengerName || match.recipientName)
+                                : (match.ride?.driverName || match.driverName);
+                            applyResolvedContact({
+                                recipientName: name,
+                                recipientPhone: phone,
+                                pickup: match.ride?.pickup || match.pickup,
+                                dropoff: match.ride?.dropoff || match.dropoff,
+                                departureTime: match.ride?.departureTime || match.departureTime,
+                            });
+                            return;
+                        }
+                    }
+                }
+            } catch (err: any) {
+                if (err?.name === 'AbortError' || abort.signal.aborted) return;
+                console.error('Fetch chat contact error:', err);
+            } finally {
+                abort.cleanup();
+                if (isMountedRef.current && seq === contactSeqRef.current) {
+                    setContactLoading(false);
+                }
+            }
+        };
+
+        void resolveContact();
+
+        return () => {
+            abort.controller.abort();
+            abort.cleanup();
+        };
+    }, [bookingId, recipientPhone, user?.role, logout]);
 
     useEffect(() => {
         const prevCount = prevMessageCountRef.current;
@@ -309,6 +451,46 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
         { label: t('chat.slightDelay'), text: t('chat.slightDelay') },
     ];
 
+    const safePhone = (resolvedRecipientPhone || '').replace(/[^0-9+]/g, '');
+    const displayRecipientName = resolvedRecipientName || (user?.role === 'driver' ? 'Passenger' : 'Driver');
+
+    const handleCallPress = () => {
+        if (contactLoading && !safePhone) {
+            return;
+        }
+        if (!safePhone) {
+            notify('Phone Unavailable', 'The phone number for this user is not available.');
+            return;
+        }
+        setCopiedPhone(false);
+        setCallModalVisible(true);
+    };
+
+    const handleCopyPhone = async () => {
+        if (!safePhone) return;
+        try {
+            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(safePhone);
+                if (isMountedRef.current) {
+                    setCopiedPhone(true);
+                }
+                notify('Number Copied', safePhone);
+            } else {
+                notify('Phone Number', safePhone);
+            }
+        } catch {
+            notify('Phone Number', safePhone);
+        }
+    };
+
+    const handleNativeDial = () => {
+        if (!safePhone) return;
+        setCallModalVisible(false);
+        Linking.openURL(`tel:${safePhone}`).catch(() => {
+            notify('Error', 'Could not open phone dialer. Number: ' + safePhone);
+        });
+    };
+
     return (
         <View style={[styles.container, { backgroundColor: colors.background }]}>
             {/* Header */}
@@ -325,11 +507,15 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
                         <View style={styles.headerAvatar}>
                             <Text style={{ fontSize: 20 }}>👤</Text>
                         </View>
-                        <View>
-                            <Text style={styles.recipientName}>{recipientName}</Text>
+                        <View style={styles.headerTextWrap}>
+                            <Text style={styles.recipientName} numberOfLines={1}>{displayRecipientName}</Text>
                             <View style={styles.routePill}>
                                 <Text style={styles.routeText}>RA-{(bookingId || '').slice(-4).toUpperCase()}</Text>
-                                <Text style={styles.routeArrow}> 🛣️ {pickup} → {dropoff}</Text>
+                                {(resolvedPickup || resolvedDropoff) ? (
+                                    <Text style={styles.routeArrow} numberOfLines={1}>
+                                        {' '}🛣️ {resolvedPickup || '—'} → {resolvedDropoff || '—'}
+                                    </Text>
+                                ) : null}
                             </View>
                         </View>
                     </View>
@@ -337,25 +523,17 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
 
                 <View style={styles.headerActions}>
                     <TouchableOpacity
+                        testID="chat-call-button"
+                        accessibilityLabel="Call recipient"
                         style={styles.actionCircle}
-                        onPress={() => {
-                            const safePhone = (recipientPhone || '').replace(/[^0-9+]/g, '');
-                            if (!safePhone) {
-                                notify('Phone Unavailable', 'The phone number for this user is not available.');
-                                return;
-                            }
-                            if (Platform.OS === 'web') {
-                                confirmAction('Call', `Call ${recipientName} at ${safePhone}?`, () => {
-                                    window.open(`tel:${safePhone}`, '_self');
-                                }, 'Call');
-                            } else {
-                                Linking.openURL(`tel:${safePhone}`).catch(() => {
-                                    notify('Error', 'Could not open phone dialer. Number: ' + safePhone);
-                                });
-                            }
-                        }}
+                        disabled={contactLoading && !safePhone}
+                        onPress={handleCallPress}
                     >
-                        <Text>📞</Text>
+                        {contactLoading && !safePhone ? (
+                            <ActivityIndicator size="small" color="#FFFFFF" />
+                        ) : (
+                            <Text>📞</Text>
+                        )}
                     </TouchableOpacity>
                 </View>
             </View>
@@ -363,7 +541,7 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
             {/* Sub-header */}
             <View style={[styles.subHeader, { backgroundColor: isDark ? '#1C2939' : '#E8F0FE', borderBottomColor: colors.borderColor }]}>
                 <Text style={[styles.subHeaderText, { color: colors.primary }]}>
-                    ● {user?.role === 'driver' ? `${t('chat.passenger')}: ` : `${t('chat.driver')}: `}{recipientName}  •  {seatInfo || 'Seat 2A'}  •  Dep. {departureTime}
+                    ● {user?.role === 'driver' ? `${t('chat.passenger')}: ` : `${t('chat.driver')}: `}{displayRecipientName}  •  {seatInfo || 'Seat 2A'}  •  Dep. {resolvedDepartureTime || '—'}
                 </Text>
             </View>
 
@@ -451,6 +629,111 @@ const ChatScreen: React.FC<ChatScreenProps> = ({
                     </TouchableOpacity>
                 </View>
             </KeyboardAvoidingView>
+
+            {/* In-app Call Confirmation Modal */}
+            <Modal
+                visible={callModalVisible}
+                transparent
+                animationType="fade"
+                onRequestClose={() => setCallModalVisible(false)}
+            >
+                <View testID="chat-call-modal" style={styles.callModalOverlay}>
+                    <View
+                        style={[
+                            styles.callModalCard,
+                            {
+                                backgroundColor: isDark ? '#1A2332' : '#FFFFFF',
+                                borderColor: colors.borderColor,
+                            },
+                        ]}
+                    >
+                        <Text style={styles.callModalIcon}>📞</Text>
+                        <Text style={[styles.callModalTitle, { color: colors.textColor }]}>
+                            Call {displayRecipientName}
+                        </Text>
+                        <Text
+                            testID="chat-call-modal-phone"
+                            selectable
+                            style={[styles.callModalPhone, { color: colors.primary }]}
+                        >
+                            {safePhone}
+                        </Text>
+
+                        {Platform.OS === 'web' ? (
+                            <>
+                                {React.createElement(
+                                    'a',
+                                    {
+                                        href: `tel:${safePhone}`,
+                                        'data-testid': 'chat-call-tel-link',
+                                        onClick: () => {
+                                            setTimeout(() => {
+                                                if (isMountedRef.current) {
+                                                    setCallModalVisible(false);
+                                                }
+                                            }, 150);
+                                        },
+                                        style: {
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            width: '100%',
+                                            paddingTop: 12,
+                                            paddingBottom: 12,
+                                            paddingLeft: 16,
+                                            paddingRight: 16,
+                                            borderRadius: 12,
+                                            backgroundColor: colors.primary,
+                                            color: '#FFFFFF',
+                                            fontWeight: '700',
+                                            fontSize: 15,
+                                            textDecoration: 'none',
+                                            textAlign: 'center',
+                                            boxSizing: 'border-box',
+                                            cursor: 'pointer',
+                                            marginBottom: 10,
+                                        },
+                                    },
+                                    `📞 Call Now (${safePhone})`
+                                )}
+                                <TouchableOpacity
+                                    testID="chat-call-copy-button"
+                                    style={[
+                                        styles.callModalSecondaryBtn,
+                                        {
+                                            borderColor: colors.borderColor,
+                                            backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : '#F4F6FA',
+                                        },
+                                    ]}
+                                    onPress={() => {
+                                        void handleCopyPhone();
+                                    }}
+                                >
+                                    <Text style={[styles.callModalSecondaryBtnText, { color: colors.textColor }]}>
+                                        {copiedPhone ? '✓ Number Copied' : '📋 Copy Number'}
+                                    </Text>
+                                </TouchableOpacity>
+                            </>
+                        ) : (
+                            <TouchableOpacity
+                                testID="chat-call-confirm-button"
+                                style={[styles.callModalPrimaryBtn, { backgroundColor: colors.primary }]}
+                                onPress={handleNativeDial}
+                            >
+                                <Text style={styles.callModalPrimaryBtnText}>📞 Call Now</Text>
+                            </TouchableOpacity>
+                        )}
+
+                        <TouchableOpacity
+                            testID="chat-call-cancel-button"
+                            style={[styles.callModalCancelBtn, { borderColor: colors.borderColor }]}
+                            onPress={() => setCallModalVisible(false)}
+                        >
+                            <Text style={[styles.callModalCancelText, { color: colors.subtextColor }]}>Cancel</Text>
+                        </TouchableOpacity>
+                    </View>
+                </View>
+            </Modal>
         </View>
     );
 };
@@ -472,10 +755,16 @@ const styles = StyleSheet.create({
     },
     headerInfo: {
         flex: 1,
+        minWidth: 0,
     },
     headerTitleRow: {
         flexDirection: 'row',
         alignItems: 'center',
+        minWidth: 0,
+    },
+    headerTextWrap: {
+        flex: 1,
+        minWidth: 0,
     },
     headerAvatar: {
         width: 40,
@@ -485,6 +774,7 @@ const styles = StyleSheet.create({
         justifyContent: 'center',
         alignItems: 'center',
         marginRight: 12,
+        flexShrink: 0,
     },
     recipientName: {
         color: '#FFF',
@@ -495,19 +785,25 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         alignItems: 'center',
         marginTop: 2,
+        minWidth: 0,
     },
     routeText: {
         color: '#FFF',
         fontSize: 11,
         opacity: 0.9,
+        flexShrink: 0,
     },
     routeArrow: {
         color: '#FFF',
         fontSize: 11,
         opacity: 0.9,
+        flex: 1,
+        minWidth: 0,
     },
     headerActions: {
         flexDirection: 'row',
+        flexShrink: 0,
+        zIndex: 50,
     },
     actionCircle: {
         width: 36,
@@ -517,6 +813,8 @@ const styles = StyleSheet.create({
         justifyContent: 'center',
         alignItems: 'center',
         marginLeft: 10,
+        flexShrink: 0,
+        zIndex: 50,
     },
     subHeader: {
         paddingVertical: 10,
@@ -638,6 +936,83 @@ const styles = StyleSheet.create({
         color: '#FFF',
         fontSize: 20,
         fontWeight: 'bold',
+    },
+    callModalOverlay: {
+        flex: 1,
+        backgroundColor: 'rgba(0,0,0,0.55)',
+        justifyContent: 'center',
+        alignItems: 'center',
+        padding: 24,
+    },
+    callModalCard: {
+        width: '100%',
+        maxWidth: 360,
+        borderRadius: 20,
+        borderWidth: 1,
+        padding: 24,
+        alignItems: 'center',
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 8 },
+        shadowOpacity: 0.25,
+        shadowRadius: 16,
+        elevation: 16,
+    },
+    callModalIcon: {
+        fontSize: 36,
+        marginBottom: 8,
+    },
+    callModalTitle: {
+        fontSize: 18,
+        fontWeight: 'bold',
+        textAlign: 'center',
+        marginBottom: 6,
+    },
+    callModalPhone: {
+        fontSize: 18,
+        fontWeight: '700',
+        letterSpacing: 0.5,
+        marginBottom: 18,
+    },
+    callModalPrimaryBtn: {
+        width: '100%',
+        paddingVertical: 12,
+        paddingHorizontal: 16,
+        borderRadius: 12,
+        alignItems: 'center',
+        justifyContent: 'center',
+        marginBottom: 10,
+    },
+    callModalPrimaryBtnText: {
+        color: '#FFFFFF',
+        fontSize: 15,
+        fontWeight: '700',
+    },
+    callModalSecondaryBtn: {
+        width: '100%',
+        paddingVertical: 11,
+        paddingHorizontal: 16,
+        borderRadius: 12,
+        borderWidth: 1,
+        alignItems: 'center',
+        justifyContent: 'center',
+        marginBottom: 10,
+    },
+    callModalSecondaryBtnText: {
+        fontSize: 14,
+        fontWeight: '600',
+    },
+    callModalCancelBtn: {
+        width: '100%',
+        paddingVertical: 10,
+        paddingHorizontal: 16,
+        borderRadius: 12,
+        borderWidth: 1,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    callModalCancelText: {
+        fontSize: 14,
+        fontWeight: '600',
     },
 });
 
