@@ -84,6 +84,38 @@ export function loginStepReducer(state: LoginStep, action: LoginStepAction): Log
     return state;
 }
 
+export function mapFirebaseOtpError(err: any, currentHost: string): string {
+    const errCode = err?.code || '';
+    const errMsg = err?.message || 'Firebase SMS request failed';
+
+    if (
+        errCode === 'auth/unauthorized-domain' ||
+        errMsg.includes('auth/unauthorized-domain') ||
+        errMsg.includes('Hostname match not found')
+    ) {
+        return `Domain unauthorized: '${currentHost}' is not in Firebase authorized domains.`;
+    }
+    if (errCode === 'auth/captcha-check-failed' || errMsg.includes('auth/captcha-check-failed')) {
+        return 'reCAPTCHA verification failed. Please tap Send OTP again or refresh the page.';
+    }
+    if (errCode === 'auth/quota-exceeded') {
+        return 'Daily SMS limit reached. Please try again tomorrow or contact support.';
+    }
+    if (errCode === 'auth/too-many-requests') {
+        return 'Too many attempts. Requests to this number are temporarily paused. Please try again in a few minutes.';
+    }
+    if (errCode === 'auth/billing-not-enabled') {
+        return 'SMS delivery requires Firebase Blaze plan enabled.';
+    }
+    if (errCode === 'auth/invalid-phone-number') {
+        return 'Invalid phone number format. Please check the digits.';
+    }
+    if (errCode === 'auth/network-request-failed' || errMsg.includes('auth/network-request-failed')) {
+        return 'Network error while verifying phone number. Please check your internet connection and try again.';
+    }
+    return `${errMsg} (${errCode || 'error'})`;
+}
+
 const EMPTY_OTP_DIGITS = ['', '', '', '', '', ''];
 
 interface LoginScreenProps {
@@ -224,11 +256,33 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                     size: 'invisible',
                     callback: () => {
                         console.log('[Firebase Recaptcha] Verified silently');
-                    }
+                    },
+                    'expired-callback': () => {
+                        console.warn('[Firebase Recaptcha] Token expired, clearing verifier');
+                        if (recaptchaVerifierRef.current) {
+                            try { recaptchaVerifierRef.current.clear(); } catch {}
+                            recaptchaVerifierRef.current = null;
+                        }
+                    },
+                    'error-callback': (error: any) => {
+                        console.warn('[Firebase Recaptcha] Verification error, clearing verifier:', error);
+                        if (recaptchaVerifierRef.current) {
+                            try { recaptchaVerifierRef.current.clear(); } catch {}
+                            recaptchaVerifierRef.current = null;
+                        }
+                    },
                 });
                 recaptchaVerifierRef.current = verifier;
+                if (typeof verifier.render === 'function') {
+                    await verifier.render();
+                }
             } catch (err) {
-                console.warn('[Firebase Recaptcha] Setup warning:', err);
+                console.warn('[Firebase Recaptcha] Setup error:', err);
+                if (recaptchaVerifierRef.current) {
+                    try { recaptchaVerifierRef.current.clear(); } catch {}
+                    recaptchaVerifierRef.current = null;
+                }
+                throw err;
             }
         }
     };
@@ -362,25 +416,8 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
                 const existingContainers = document.querySelectorAll('[id^="recaptcha-container"]');
                 existingContainers.forEach(el => el.remove());
             }
-            const errCode = err?.code || '';
-            const errMsg = err?.message || 'Firebase SMS request failed';
             const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'goraahi.in';
-            
-            if (errCode === 'auth/unauthorized-domain' || errMsg.includes('auth/captcha-check-failed') || errMsg.includes('Hostname match not found')) {
-                setAuthError(`Domain unauthorized: '${currentHost}' is not in Firebase authorized domains.`);
-            } else if (errCode === 'auth/quota-exceeded') {
-                setAuthError('Daily SMS limit reached. Please try again tomorrow or contact support.');
-            } else if (errCode === 'auth/too-many-requests') {
-                setAuthError('Too many attempts. Requests to this number are temporarily paused. Please try again in a few minutes.');
-            } else if (errCode === 'auth/billing-not-enabled') {
-                setAuthError('SMS delivery requires Firebase Blaze plan enabled.');
-            } else if (errCode === 'auth/invalid-phone-number') {
-                setAuthError('Invalid phone number format. Please check the digits.');
-            } else if (errCode === 'auth/captcha-check-failed') {
-                setAuthError('Verification check failed. Please refresh the page and try again.');
-            } else {
-                setAuthError(`${errMsg} (${errCode || 'error'})`);
-            }
+            setAuthError(mapFirebaseOtpError(err, currentHost));
         } finally {
             setLoading(false);
         }

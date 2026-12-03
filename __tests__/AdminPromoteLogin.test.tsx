@@ -109,7 +109,7 @@ jest.mock('firebase/app', () => ({
 
 jest.mock('firebase/auth', () => ({
   getAuth: jest.fn(() => ({})),
-  RecaptchaVerifier: jest.fn(() => ({ clear: mockRecaptchaClear })),
+  RecaptchaVerifier: jest.fn(() => ({ clear: mockRecaptchaClear, render: jest.fn(async () => 0) })),
   signInWithPhoneNumber: (...args: any[]) => mockSignInWithPhoneNumber(...args),
 }));
 

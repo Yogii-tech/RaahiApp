@@ -6,6 +6,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="theme-color" content="#181F2A" />
   <meta name="description" content="GoRaahi - Local, trusted rides in the hills" />
+  <script>
+    (function () {
+      if (window.location && window.location.hostname && window.location.hostname.toLowerCase() === 'www.goraahi.in') {
+        window.location.replace(
+          'https://goraahi.in' +
+            (window.location.pathname || '') +
+            (window.location.search || '') +
+            (window.location.hash || '')
+        );
+      }
+    })();
+  </script>
   <link rel="manifest" href="/manifest.json" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
