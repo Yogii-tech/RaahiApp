@@ -120,7 +120,7 @@ describe('ChatScreen call & contact resolution', () => {
         }
     });
 
-    it('resolves missing recipientPhone from /api/chat/:bookingId/contact and opens web call modal with tel: link without window.confirm', async () => {
+    it('resolves missing recipientPhone from /api/chat/:bookingId/contact and renders a direct web tel: link with no modal popup', async () => {
         (Platform as any).OS = 'web';
         const confirmSpy = jest.fn(() => false);
         (global as any).window = { ...(originalWindow || {}), confirm: confirmSpy };
@@ -169,41 +169,26 @@ describe('ChatScreen call & contact resolution', () => {
         expect(textContent).toContain('Connaught Place New Delhi Terminal');
         expect(textContent).toContain('08:30 AM');
 
-        const callButton = root.findByProps({ testID: 'chat-call-button' });
-        expect(callButton).toBeDefined();
+        const telLink = root.findByProps({ 'data-testid': 'chat-call-tel-link' });
+        expect(telLink.type).toBe('a');
+        expect(telLink.props.href).toBe('tel:+919876543210');
 
         const nameNodes = root.findAll(
             node => node.type === Text && node.props.numberOfLines === 1 && collectText(node).includes('Aarav Verma')
         );
         expect(nameNodes.length).toBeGreaterThan(0);
 
-        const headerActionsStyle = StyleSheet.flatten(callButton.parent?.props?.style);
+        const headerActionsStyle = StyleSheet.flatten(telLink.parent?.props?.style);
         expect(headerActionsStyle.flexShrink).toBe(0);
         expect(headerActionsStyle.zIndex).toBe(50);
-
-        await act(async () => {
-            callButton.props.onPress();
-        });
 
         expect(confirmSpy).not.toHaveBeenCalled();
         expect(mockConfirmAction).not.toHaveBeenCalled();
         expect(mockNotify).not.toHaveBeenCalledWith('Phone Unavailable', expect.any(String));
-
-        const modal = root.findByType(Modal);
-        expect(modal.props.visible).toBe(true);
-
-        const modalPhone = root.findByProps({ testID: 'chat-call-modal-phone' });
-        expect(modalPhone.props.children).toBe('+919876543210');
-
-        const telLink = root.findByProps({ 'data-testid': 'chat-call-tel-link' });
-        expect(telLink.type).toBe('a');
-        expect(telLink.props.href).toBe('tel:+919876543210');
-
-        const copyBtn = root.findByProps({ testID: 'chat-call-copy-button' });
-        expect(copyBtn).toBeDefined();
+        expect(root.findAllByType(Modal).length).toBe(0);
     });
 
-    it('falls back to /api/rides/requests when /api/chat/:bookingId/contact returns 404', async () => {
+    it('falls back to /api/rides/requests when /api/chat/:bookingId/contact returns 404 and dials directly on native without a popup', async () => {
         (Platform as any).OS = 'ios';
         const openUrlSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true as any);
 
@@ -256,14 +241,7 @@ describe('ChatScreen call & contact resolution', () => {
             callButton.props.onPress();
         });
 
-        const modalPhone = root.findByProps({ testID: 'chat-call-modal-phone' });
-        expect(modalPhone.props.children).toBe('9811122233');
-
-        const nativeCallBtn = root.findByProps({ testID: 'chat-call-confirm-button' });
-        await act(async () => {
-            nativeCallBtn.props.onPress();
-        });
-
+        expect(root.findAllByType(Modal).length).toBe(0);
         expect(openUrlSpy).toHaveBeenCalledWith('tel:9811122233');
         openUrlSpy.mockRestore();
     });
