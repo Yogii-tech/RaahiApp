@@ -288,6 +288,15 @@ const ParcelBookingView: React.FC<ParcelBookingViewProps> = ({ onBack }) => {
 
         fetchingRidesRef.current = true;
         setFetchingRides(true);
+        // Save recent-search telemetry best-effort so telemetry/network failure never blocks searching
+        apiRequest('/api/rides/recent', {
+            method: 'POST',
+            body: JSON.stringify({
+                pickup: pickup.trim(),
+                dropoff: dropoff.trim(),
+                rideType: 'parcel',
+            }),
+        }, logout).catch(() => {});
         try {
             const dateParts = selectedDate.trim().split('/');
             const apiDate = dateParts.length === 3

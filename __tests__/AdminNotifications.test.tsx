@@ -130,9 +130,14 @@ jest.mock('../src/screens/admin/AdminSettingsView', () => () => null);
 
 import AdminDashboardScreen from '../src/screens/admin/AdminDashboardScreen';
 import {
+  AdminNotificationBellPopover,
+  AdminNotificationsView,
+} from '../src/screens/admin/AdminNotificationsPanel';
+import {
   extractNotificationContext,
   formatRelativeTime,
   getContextTagsFromNotification,
+  getNotificationAppearance,
   mergeAndDeduplicateNotifications,
   normalizeNotificationsList,
   parseAdminDeepLinkSearch,
@@ -235,6 +240,8 @@ describe('adminNotifications utilities', () => {
     expect(resolveAdminTargetView({ type: 'ride_cancelled' })).toBe('cancelled_rides');
     expect(resolveAdminTargetView({ type: 'parcel_cancelled' })).toBe('parcels');
     expect(resolveAdminTargetView({ type: 'review_submitted' })).toBe('drivers');
+    expect(resolveAdminTargetView({ type: 'ride_search' })).toBe('active_rides');
+    expect(resolveAdminTargetView({ type: 'parcel_search' })).toBe('parcels');
     expect(resolveAdminTargetView({ type: 'unknown_event' })).toBe('NOTIFICATIONS');
   });
 
@@ -243,11 +250,26 @@ describe('adminNotifications utilities', () => {
     expect(resolveNotificationCategory({ type: 'driver_kyc_submitted' })).toBe('drivers');
     expect(resolveNotificationCategory({ type: 'vehicle_updated' })).toBe('drivers');
     expect(resolveNotificationCategory({ type: 'ride_started' })).toBe('rides');
+    expect(resolveNotificationCategory({ type: 'ride_search' })).toBe('rides');
     expect(resolveNotificationCategory({ type: 'booking_cancelled' })).toBe('bookings');
     expect(resolveNotificationCategory({ type: 'parcel_created' })).toBe('parcels');
+    expect(resolveNotificationCategory({ type: 'parcel_search' })).toBe('parcels');
     expect(resolveNotificationCategory({ type: 'review_submitted' })).toBe('reviews');
     expect(resolveNotificationCategory({ type: 'user_registered' })).toBe('users');
     expect(resolveNotificationCategory({ type: 'admin_promoted' })).toBe('system');
+  });
+
+  test('getNotificationAppearance returns search icons, colors, and labels for ride_search and parcel_search', () => {
+    expect(getNotificationAppearance('ride_search')).toEqual({
+      icon: '🔍',
+      color: '#06B6D4',
+      label: 'SEARCH',
+    });
+    expect(getNotificationAppearance('parcel_search')).toEqual({
+      icon: '🔎',
+      color: '#8B5CF6',
+      label: 'PARCEL SEARCH',
+    });
   });
 
   test('formatRelativeTime formats seconds, minutes, hours, days cleanly', () => {
@@ -333,6 +355,109 @@ describe('adminNotifications utilities', () => {
     expect(tags).toContain('Driver: Driver Ramesh');
     expect(tags).toContain('To: Rohan');
     expect(tags).not.toContain('Driver Ramesh (9811112222)');
+  });
+
+  test('normalizes, extracts route search context, and builds context tags for ride_search and parcel_search', () => {
+    const normalized = normalizeNotificationsList([
+      {
+        _id: 'search-ride-1',
+        title: '🔍 Ride Search',
+        message: 'Oggy (9045277622) searched for a ride: Haldwani → Bageshwar.',
+        type: 'ride_search',
+        relatedId: '674f0011223344556677c3d4',
+        metadata: {
+          actorName: 'Oggy',
+          actorPhone: '9045277622',
+          passengerName: 'Oggy',
+          userId: '674f0011223344556677c3d4',
+          pickup: 'Haldwani',
+          dropoff: 'Bageshwar',
+          rideType: 'seat',
+        },
+        read: false,
+        createdAt: '2026-12-03T12:00:00Z',
+      },
+      {
+        _id: 'search-parcel-1',
+        title: '🔍 Parcel Search',
+        message: 'Oggy (9045277622) searched for parcel delivery: Haldwani → Bageshwar.',
+        type: 'parcel_search',
+        relatedId: '674f0011223344556677c3d4',
+        metadata: {
+          actorName: 'Oggy',
+          actorPhone: '9045277622',
+          passengerName: 'Oggy',
+          userId: '674f0011223344556677c3d4',
+          pickup: 'Haldwani',
+          dropoff: 'Bageshwar',
+          rideType: 'parcel',
+        },
+        read: false,
+        createdAt: '2026-12-03T11:55:00Z',
+      },
+    ]);
+
+    expect(normalized).toHaveLength(2);
+    expect(normalized[0].category).toBe('rides');
+    expect(normalized[1].category).toBe('parcels');
+
+    // Uses searched location instead of userId hex
+    expect(
+      extractNotificationContext({
+        type: normalized[0].type,
+        relatedId: normalized[0].relatedId,
+        targetView: resolveAdminTargetView({ type: normalized[0].type }),
+        metadata: normalized[0].metadata,
+      })
+    ).toEqual({ searchQuery: 'Haldwani' });
+
+    expect(
+      extractNotificationContext({
+        type: normalized[1].type,
+        relatedId: normalized[1].relatedId,
+        targetView: resolveAdminTargetView({ type: normalized[1].type }),
+        metadata: normalized[1].metadata,
+      })
+    ).toEqual({ searchQuery: 'Haldwani' });
+
+    // Fallback order: pickup -> dropoff -> passengerName -> actorPhone -> ''
+    expect(
+      extractNotificationContext({
+        type: 'ride_search',
+        relatedId: '674f0011223344556677c3d4',
+        metadata: { dropoff: 'Bageshwar', passengerName: 'Oggy', actorPhone: '9045277622' },
+      })
+    ).toEqual({ searchQuery: 'Bageshwar' });
+    expect(
+      extractNotificationContext({
+        type: 'parcel_search',
+        relatedId: '674f0011223344556677c3d4',
+        metadata: { passengerName: 'Oggy', actorPhone: '9045277622' },
+      })
+    ).toEqual({ searchQuery: 'Oggy' });
+    expect(
+      extractNotificationContext({
+        type: 'ride_search',
+        relatedId: '674f0011223344556677c3d4',
+        metadata: { actorPhone: '9045277622' },
+      })
+    ).toEqual({ searchQuery: '9045277622' });
+    expect(
+      extractNotificationContext({
+        type: 'ride_search',
+        relatedId: '674f0011223344556677c3d4',
+        metadata: {},
+      })
+    ).toEqual({ searchQuery: '' });
+
+    expect(getContextTagsFromNotification(normalized[0])).toEqual([
+      'Oggy (9045277622)',
+      'Haldwani → Bageshwar',
+    ]);
+    expect(getContextTagsFromNotification(normalized[1])).toEqual([
+      'Oggy (9045277622)',
+      'Haldwani → Bageshwar',
+    ]);
   });
 
   test('parseAdminDeepLinkSearch extracts query params and normalizes notification lists', () => {
@@ -627,5 +752,156 @@ describe('AdminDashboardScreen Notifications & Push Integration', () => {
     await act(async () => {
       renderer.unmount();
     });
+  });
+});
+
+describe('AdminNotificationsPanel route-search rendering', () => {
+  const SEARCH_NOTIFICATIONS = normalizeNotificationsList([
+    {
+      id: 'rs-1',
+      title: '🔍 Ride Search',
+      message: 'Oggy (9045277622) searched for a ride: Haldwani → Bageshwar.',
+      type: 'ride_search',
+      relatedId: '674f0011223344556677c3d4',
+      metadata: {
+        actorName: 'Oggy',
+        actorPhone: '9045277622',
+        passengerName: 'Oggy',
+        userId: '674f0011223344556677c3d4',
+        pickup: 'Haldwani',
+        dropoff: 'Bageshwar',
+        rideType: 'seat',
+      },
+      read: false,
+      createdAt: new Date(Date.now() - 60 * 1000).toISOString(),
+    },
+    {
+      id: 'ps-1',
+      title: '🔍 Parcel Search',
+      message: 'Oggy (9045277622) searched for parcel delivery: Haldwani → Bageshwar.',
+      type: 'parcel_search',
+      relatedId: '674f0011223344556677c3d4',
+      metadata: {
+        actorName: 'Oggy',
+        actorPhone: '9045277622',
+        passengerName: 'Oggy',
+        userId: '674f0011223344556677c3d4',
+        pickup: 'Haldwani',
+        dropoff: 'Bageshwar',
+        rideType: 'parcel',
+      },
+      read: false,
+      createdAt: new Date(Date.now() - 2 * 60 * 1000).toISOString(),
+    },
+  ]);
+
+  let activeRenderer: ReactTestRenderer.ReactTestRenderer | null = null;
+
+  afterEach(async () => {
+    if (activeRenderer) {
+      const toUnmount = activeRenderer;
+      activeRenderer = null;
+      await act(async () => {
+        toUnmount.unmount();
+      });
+    }
+  });
+
+  test('renders ride_search and parcel_search in AdminNotificationBellPopover', async () => {
+    const onSelectNotification = jest.fn();
+    let renderer!: ReactTestRenderer.ReactTestRenderer;
+
+    await act(async () => {
+      renderer = ReactTestRenderer.create(
+        <AdminNotificationBellPopover
+          visible={true}
+          notifications={SEARCH_NOTIFICATIONS}
+          unreadCount={2}
+          loading={false}
+          markingAllRead={false}
+          isDark={false}
+          pushPermission="granted"
+          onClose={jest.fn()}
+          onSelectNotification={onSelectNotification}
+          onMarkAllRead={jest.fn()}
+          onViewAll={jest.fn()}
+          onRefresh={jest.fn()}
+          onRequestPushPermission={jest.fn()}
+        />
+      );
+      activeRenderer = renderer;
+    });
+
+    const popoverText = collectText(findByTestId(renderer.root, 'admin-bell-popover'));
+    expect(popoverText).toContain('🔍 Ride Search');
+    expect(popoverText).toContain('Oggy (9045277622) searched for a ride: Haldwani → Bageshwar.');
+    expect(popoverText).toContain('🔍 Parcel Search');
+    expect(popoverText).toContain('Oggy (9045277622) searched for parcel delivery: Haldwani → Bageshwar.');
+
+    await act(async () => {
+      findPressableByTestId(renderer.root, 'admin-popover-item-rs-1').props.onPress();
+    });
+    expect(onSelectNotification).toHaveBeenCalledWith(SEARCH_NOTIFICATIONS[0]);
+  });
+
+  test('renders ride_search and parcel_search cards, tags, labels, and category filters in AdminNotificationsView', async () => {
+    const onNavigateNotification = jest.fn();
+    let renderer!: ReactTestRenderer.ReactTestRenderer;
+
+    await act(async () => {
+      renderer = ReactTestRenderer.create(
+        <AdminNotificationsView
+          notifications={SEARCH_NOTIFICATIONS}
+          unreadCount={2}
+          loading={false}
+          refreshing={false}
+          error={null}
+          markingAllRead={false}
+          clearing={false}
+          testingPush={false}
+          isDark={false}
+          pushPermission="granted"
+          onRefresh={jest.fn()}
+          onMarkRead={jest.fn()}
+          onMarkAllRead={jest.fn()}
+          onClearAll={jest.fn()}
+          onNavigateNotification={onNavigateNotification}
+          onRequestPushPermission={jest.fn()}
+          onSendTestPush={jest.fn()}
+        />
+      );
+      activeRenderer = renderer;
+    });
+
+    const rideCardText = collectText(findByTestId(renderer.root, 'admin-notif-card-rs-1'));
+    expect(rideCardText).toContain('SEARCH');
+    expect(rideCardText).toContain('Oggy (9045277622)');
+    expect(rideCardText).toContain('Haldwani → Bageshwar');
+    expect(rideCardText).toContain('Open Active Rides →');
+
+    const parcelCardText = collectText(findByTestId(renderer.root, 'admin-notif-card-ps-1'));
+    expect(parcelCardText).toContain('PARCEL SEARCH');
+    expect(parcelCardText).toContain('Oggy (9045277622)');
+    expect(parcelCardText).toContain('Haldwani → Bageshwar');
+    expect(parcelCardText).toContain('Open Parcels Overview →');
+
+    // Filter by Rides -> shows ride_search only
+    await act(async () => {
+      findPressableByTestId(renderer.root, 'admin-notifs-filter-rides').props.onPress();
+    });
+    expect(queryByTestId(renderer.root, 'admin-notif-card-rs-1').length).toBeGreaterThan(0);
+    expect(queryByTestId(renderer.root, 'admin-notif-card-ps-1')).toHaveLength(0);
+
+    // Filter by Parcels -> shows parcel_search only
+    await act(async () => {
+      findPressableByTestId(renderer.root, 'admin-notifs-filter-parcels').props.onPress();
+    });
+    expect(queryByTestId(renderer.root, 'admin-notif-card-rs-1')).toHaveLength(0);
+    expect(queryByTestId(renderer.root, 'admin-notif-card-ps-1').length).toBeGreaterThan(0);
+
+    await act(async () => {
+      findPressableByTestId(renderer.root, 'admin-notif-card-ps-1').props.onPress();
+    });
+    expect(onNavigateNotification).toHaveBeenCalledWith(SEARCH_NOTIFICATIONS[1]);
   });
 });

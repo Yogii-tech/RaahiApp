@@ -141,6 +141,7 @@ const TYPE_TO_ADMIN_VIEW: Record<string, AdminView> = {
   driver_rekyc_requested: 'drivers',
   driver_deleted: 'drivers',
   // Rides
+  ride_search: 'active_rides',
   ride_created: 'active_rides',
   ride_started: 'active_rides',
   ride_completed: 'completed_rides',
@@ -154,6 +155,7 @@ const TYPE_TO_ADMIN_VIEW: Record<string, AdminView> = {
   booking_request: 'bookings',
   booking_status: 'bookings',
   // Parcels
+  parcel_search: 'parcels',
   parcel_created: 'parcels',
   parcel_confirmed: 'parcels',
   parcel_rejected: 'parcels',
@@ -285,6 +287,8 @@ export function getNotificationAppearance(
       return { icon: '🔄', color: '#F59E0B', label: 'RE-KYC' };
     case 'vehicle_updated':
       return { icon: '🚐', color: '#3B7DDD', label: 'VEHICLE' };
+    case 'ride_search':
+      return { icon: '🔍', color: '#06B6D4', label: 'SEARCH' };
     case 'ride_created':
     case 'ride_started':
       return { icon: '🚙', color: '#10B981', label: 'RIDE' };
@@ -300,6 +304,8 @@ export function getNotificationAppearance(
     case 'booking_rejected':
     case 'booking_cancelled':
       return { icon: '⚠️', color: '#EF4444', label: 'BOOKING' };
+    case 'parcel_search':
+      return { icon: '🔎', color: '#8B5CF6', label: 'PARCEL SEARCH' };
     case 'parcel_created':
       return { icon: '📦', color: '#8B5CF6', label: 'PARCEL' };
     case 'parcel_confirmed':
@@ -391,6 +397,12 @@ export function extractNotificationContext(input: {
 
   if (target === 'NOTIFICATIONS' || target === 'dashboard' || target === 'settings' || target === 'reports' || target === 'audit_logs') {
     return { searchQuery: '', bid };
+  }
+
+  if (typeKey === 'ride_search' || typeKey === 'parcel_search') {
+    return {
+      searchQuery: meta.pickup || meta.dropoff || meta.passengerName || meta.actorPhone || '',
+    };
   }
 
   if (target === 'bookings') {
